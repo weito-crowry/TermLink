@@ -26,6 +26,7 @@ use crate::protocol::{
     field_int, field_str, int_value, proxy_method_allowed, read_frame, str_value, write_frame,
     Role, PROTOCOL_VERSION,
 };
+use crate::tabs::{aggregate_tabs, TabConfig};
 use crate::vt::VtState;
 
 #[derive(Debug, Clone)]
@@ -89,6 +90,7 @@ struct CoreState {
     last_activity: Instant,
     next_id: u64,
     sandbox_detected: bool,
+    sandbox_account: String,
 }
 
 impl CoreState {
@@ -105,8 +107,18 @@ impl CoreState {
     }
 
     fn broadcast(&mut self, session_id: &str, frame: EventFrame) {
+        // Lifecycle events also go to global ("*") subscribers so
+        // the GUI learns about automatic Codex tabs without
+        // polling. Chunk events stay per-session only.
+        let lifecycle = frame.iter().any(|(key, value)| {
+            key == "event"
+                && matches!(
+                    value.as_str(),
+                    Some("session_registered") | Some("session_state")
+                )
+        });
         self.subscribers.retain(|subscriber| {
-            if subscriber.session_id != session_id {
+            if subscriber.session_id != session_id && !(lifecycle && subscriber.session_id == "*") {
                 return true;
             }
             subscriber.tx.send(frame.clone()).is_ok()
@@ -137,6 +149,25 @@ fn session_event(session_id: &str, state: SessionState, exit_code: Option<i64>) 
             "exit_code".into(),
             exit_code.map(int_value).unwrap_or(JsonValue::Null),
         ),
+    ]
+}
+
+fn registered_event(record: &SessionRecord) -> EventFrame {
+    vec![
+        ("type".into(), str_value("event")),
+        ("event".into(), str_value("session_registered")),
+        ("session_id".into(), str_value(record.session_id.clone())),
+        ("kind".into(), str_value(record.kind.as_str())),
+        ("project_id".into(), str_value(record.project_id.clone())),
+        (
+            "codex_thread_id".into(),
+            str_value(record.codex_thread_id.clone()),
+        ),
+        ("command".into(), str_value(record.command.clone())),
+        // Automatic tabs must not steal focus (review 1788
+        // finding 5); the flag makes that contract explicit for
+        // GUI implementations.
+        ("focus".into(), JsonValue::Bool(false)),
     ]
 }
 
@@ -172,6 +203,7 @@ pub fn run_core(options: &CoreOptions) -> io::Result<CoreOutcome> {
         last_activity: Instant::now(),
         next_id: 1,
         sandbox_detected: listener.sandbox_detected,
+        sandbox_account: listener.sandbox_account.clone(),
     }));
 
     if !options.idle_exit.is_zero() {
@@ -315,7 +347,10 @@ fn handle_connection(state: SharedState, connection: PipeConnection, pipe_name: 
 
     let (event_tx, event_rx) = channel::<EventFrame>();
     {
-        let sandbox_detected = state.lock().unwrap().sandbox_detected;
+        let (sandbox_detected, sandbox_account) = {
+            let state = state.lock().unwrap();
+            (state.sandbox_detected, state.sandbox_account.clone())
+        };
         let _ = write_frame(
             &mut writer,
             &[
@@ -323,6 +358,7 @@ fn handle_connection(state: SharedState, connection: PipeConnection, pipe_name: 
                 ("protocol_version", int_value(PROTOCOL_VERSION)),
                 ("role", str_value(role.as_str())),
                 ("sandbox_detected", JsonValue::Bool(sandbox_detected)),
+                ("sandbox_account", str_value(sandbox_account)),
             ],
         );
     }
@@ -404,13 +440,17 @@ fn dispatch(
         ));
     }
     match method {
-        "ping" => Ok(vec![
-            ("protocol_version".into(), int_value(PROTOCOL_VERSION)),
-            (
-                "sandbox_detected".into(),
-                JsonValue::Bool(state.lock().unwrap().sandbox_detected),
-            ),
-        ]),
+        "ping" => {
+            let (sandbox_detected, sandbox_account) = {
+                let state = state.lock().unwrap();
+                (state.sandbox_detected, state.sandbox_account.clone())
+            };
+            Ok(vec![
+                ("protocol_version".into(), int_value(PROTOCOL_VERSION)),
+                ("sandbox_detected".into(), JsonValue::Bool(sandbox_detected)),
+                ("sandbox_account".into(), str_value(sandbox_account)),
+            ])
+        }
         "list_sessions" => {
             let state = state.lock().unwrap();
             let jsonl = state
@@ -420,7 +460,15 @@ fn dispatch(
                 .map(|record| record.to_line())
                 .collect::<Vec<_>>()
                 .join("\n");
-            Ok(vec![("sessions_jsonl".into(), str_value(jsonl))])
+            let tabs_jsonl = aggregate_tabs(&state.ledger.records, &TabConfig::default())
+                .iter()
+                .map(|tab| tab.to_line())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(vec![
+                ("sessions_jsonl".into(), str_value(jsonl)),
+                ("tabs_jsonl".into(), str_value(tabs_jsonl)),
+            ])
         }
         "create_human_session" => create_human_session(state, frame),
         "register_codex_session" => register_codex_session(state, frame),
@@ -428,6 +476,7 @@ fn dispatch(
         "finish_session" => finish_session(state, frame),
         "poll_control" => poll_control(state, frame),
         "input" => input(state, frame),
+        "interrupt" => interrupt(state, frame),
         "resize" => resize(state, frame),
         "close_session" => close_session(state, frame),
         "subscribe" => subscribe(state, frame, event_tx, connection_id),
@@ -480,6 +529,7 @@ fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<Event
             command: String::new(),
             rewritten_command: String::new(),
             execution_id: String::new(),
+            codex_thread_id: String::new(),
             created_ms: now_ms(),
             finished_ms: 0,
             exit_code: None,
@@ -577,11 +627,21 @@ fn register_codex_session(state: &SharedState, frame: &JsonObject) -> Result<Eve
         command: field_str(frame, "command").to_string(),
         rewritten_command: field_str(frame, "rewritten_command").to_string(),
         execution_id: field_str(frame, "execution_id").to_string(),
+        codex_thread_id: field_str(frame, "codex_thread_id").to_string(),
         created_ms: now_ms(),
         finished_ms: 0,
         exit_code: None,
         lease_owner: "codex".into(),
     });
+    let record = state
+        .ledger
+        .records
+        .iter()
+        .find(|record| record.session_id == session_id)
+        .cloned();
+    if let Some(record) = record {
+        state.broadcast(&session_id, registered_event(&record));
+    }
     state.sessions.insert(
         session_id.clone(),
         Arc::new(Mutex::new(LiveSession {
@@ -724,6 +784,33 @@ fn input(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> 
     }
 }
 
+fn interrupt(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    // GUI-only (Proxy connections are denied by the method
+    // allowlist). Lease rules for input are N4; interruption is
+    // allowed regardless of lease owner (experiment X2), and the
+    // Proxy records the cause. Confirmation UX is N4/M6.
+    let session_id = field_str(frame, "session_id").to_string();
+    let live = live_session(state, &session_id)?;
+    let mut live = live.lock().unwrap();
+    match live.kind {
+        SessionKind::Human => {
+            let human = live
+                .human
+                .as_mut()
+                .ok_or_else(|| "human session is not live".to_string())?;
+            human.session.write_bytes(&[0x03]);
+            Ok(Vec::new())
+        }
+        SessionKind::Codex => {
+            live.control_queue.push_back(encode_object(&[
+                ("kind", str_value("interrupt")),
+                ("cause", str_value("gui")),
+            ]));
+            Ok(Vec::new())
+        }
+    }
+}
+
 fn resize(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
     let session_id = field_str(frame, "session_id").to_string();
     let size = size_from(frame);
@@ -766,6 +853,21 @@ fn subscribe(
 ) -> Result<EventFrame, String> {
     let session_id = field_str(frame, "session_id").to_string();
     let after_seq = field_int(frame, "after_seq");
+    if session_id == "*" {
+        // Global lifecycle subscription for automatic tabs.
+        let mut state = state.lock().unwrap();
+        state.touch();
+        state.subscribers.push(Subscriber {
+            session_id,
+            connection_id,
+            tx: event_tx.clone(),
+        });
+        return Ok(vec![
+            ("session_id".into(), str_value("*")),
+            ("seq".into(), int_value(0)),
+            ("snapshot".into(), str_value("")),
+        ]);
+    }
     // Snapshot capture and subscriber registration are atomic
     // with respect to chunk feeding: feeding needs the live lock,
     // registration happens while holding it. A chunk broadcast

@@ -23,7 +23,7 @@
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -31,6 +31,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use termlink_core::chunk_queue::{ChunkQueue, ChunkQueueConfig};
 use termlink_core::store::{DataStore, ObservationEvent};
 
+use crate::core_link::{Control, CoreLink, RegisterInfo};
 use crate::job::JobGuard;
 
 /// Provisional per-run recorded-body cap (design log policy values
@@ -54,6 +55,12 @@ pub struct ProxyOptions {
     /// Relay this process's stdin to the child. Tests disable it
     /// so parallel test cases never compete for the harness stdin.
     pub relay_stdin: bool,
+    /// Core pipe to register with for the automatic tab (N2).
+    /// `None` disables the Core link; connection failure also
+    /// degrades to file observation only (fail-open).
+    pub core_pipe: Option<String>,
+    /// Codex thread identity for tab aggregation, when known.
+    pub codex_thread_id: String,
 }
 
 impl ProxyOptions {
@@ -68,6 +75,8 @@ impl ProxyOptions {
             record_body: true,
             per_run_cap_bytes: DEFAULT_PER_RUN_CAP_BYTES,
             relay_stdin: true,
+            core_pipe: None,
+            codex_thread_id: String::new(),
         }
     }
 }
@@ -83,6 +92,14 @@ pub struct ProxyOutcome {
     pub recording_failures: u64,
     /// True when stdio was inherited from a terminal.
     pub tty_inherited: bool,
+    /// True when the session registered with Core (automatic
+    /// tab). False means file observation only.
+    pub core_connected: bool,
+    /// Display chunks dropped because Core/GUI could not keep
+    /// up or Core went away. Relay and recording are unaffected.
+    pub core_dropped_chunks: u64,
+    /// True when a GUI interrupt terminated the child tree.
+    pub interrupted: bool,
 }
 
 fn now_ms() -> i64 {
@@ -129,6 +146,32 @@ pub fn run_proxy(options: &ProxyOptions) -> ProxyOutcome {
     }
 
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    // Register with Core before spawning so the automatic tab
+    // exists from the first output. TTY-inherited runs skip the
+    // link (no chunk relay to display; metadata still records).
+    // Failure degrades to file observation and never delays the
+    // command beyond the bounded connect attempt.
+    let (core_link, control_receiver) = if tty {
+        (None, None)
+    } else {
+        match &options.core_pipe {
+            Some(pipe_name) => {
+                let info = RegisterInfo {
+                    project_id: options.project_id.clone(),
+                    cwd: cwd_string.clone(),
+                    command: options.command.clone(),
+                    execution_id: options.execution_id.clone(),
+                    codex_thread_id: options.codex_thread_id.clone(),
+                };
+                match CoreLink::connect(pipe_name, &info) {
+                    Some((link, receiver)) => (Some(Arc::new(link)), Some(receiver)),
+                    None => (None, None),
+                }
+            }
+            None => (None, None),
+        }
+    };
+    let core_connected = core_link.is_some();
     let effective = format!("{UTF8_PREFIX}{}", options.command);
     let mut command = Command::new(&options.shell);
     command
@@ -142,7 +185,9 @@ pub fn run_proxy(options: &ProxyOptions) -> ProxyOutcome {
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-    } else if options.relay_stdin {
+    } else if options.relay_stdin || core_link.is_some() {
+        // Piped stdin also when only GUI control injection may
+        // write to it (Core connected, Codex stdin not relayed).
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -167,8 +212,16 @@ pub fn run_proxy(options: &ProxyOptions) -> ProxyOutcome {
                 dropped_records: 0,
                 recording_failures,
                 tty_inherited: tty,
+                core_connected: core_link.is_some(),
+                core_dropped_chunks: 0,
+                interrupted: false,
             };
             record_end(store.as_ref(), options, &outcome, &mut recording_failures);
+            if let Some(link) = core_link {
+                if let Ok(link) = Arc::try_unwrap(link) {
+                    link.finish(outcome.exit_code);
+                }
+            }
             return ProxyOutcome {
                 recording_failures,
                 ..outcome
@@ -178,7 +231,7 @@ pub fn run_proxy(options: &ProxyOptions) -> ProxyOutcome {
 
     // Contain the child tree: if this proxy is terminated, the OS
     // terminates the inner shell and its descendants.
-    let _job = JobGuard::contain(child.id());
+    let job = Arc::new(JobGuard::contain(child.id()));
 
     let queue = if !tty && options.record_body {
         store.as_ref().map(|store| {
@@ -195,43 +248,93 @@ pub fn run_proxy(options: &ProxyOptions) -> ProxyOutcome {
         None
     };
 
+    // Child stdin is shared between the Codex stdin relay and
+    // GUI control injection. Writes are serialised by the mutex
+    // so the two sources never interleave byte-wise; which
+    // source may write at all is the lease rule (N4), enforced
+    // by Core before queueing a control message.
+    let child_stdin: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(child.stdin.take()));
     if !tty && options.relay_stdin {
-        if let Some(mut child_stdin) = child.stdin.take() {
-            thread::spawn(move || {
-                let mut stdin = io::stdin().lock();
-                let mut buf = [0u8; 8192];
-                loop {
-                    match stdin.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if child_stdin.write_all(&buf[..n]).is_err() {
-                                break;
+        let child_stdin = Arc::clone(&child_stdin);
+        thread::spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut guard = child_stdin.lock().unwrap();
+                        match guard.as_mut() {
+                            Some(target) => {
+                                if target.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                                let _ = target.flush();
                             }
-                            let _ = child_stdin.flush();
+                            None => break,
                         }
-                        Err(_) => break,
+                    }
+                    Err(_) => break,
+                }
+            }
+            // Codex stdin EOF closes the child's stdin.
+            *child_stdin.lock().unwrap() = None;
+        });
+    }
+    let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(control_receiver) = control_receiver {
+        let child_stdin = Arc::clone(&child_stdin);
+        let job = Arc::clone(&job);
+        let interrupted = Arc::clone(&interrupted);
+        thread::spawn(move || {
+            while let Ok(control) = control_receiver.recv() {
+                match control {
+                    Control::Stdin(data) | Control::TerminalReply(data) => {
+                        let mut guard = child_stdin.lock().unwrap();
+                        if let Some(target) = guard.as_mut() {
+                            let _ = target.write_all(&data);
+                            let _ = target.flush();
+                        }
+                    }
+                    Control::Interrupt => {
+                        interrupted.store(true, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(job) = job.as_ref() {
+                            // X2: normalise the interrupted exit
+                            // to 130; the raw code and cause are
+                            // recorded through the outcome.
+                            job.terminate(130);
+                        }
                     }
                 }
-                // Dropping closes the child's stdin: EOF.
-            });
-        }
+            }
+        });
     }
 
     let stdout_handle = if tty {
         None
     } else {
-        child
-            .stdout
-            .take()
-            .map(|src| relay(src, io::stdout(), "stdout", queue.clone()))
+        child.stdout.take().map(|src| {
+            relay(
+                src,
+                io::stdout(),
+                "stdout",
+                queue.clone(),
+                core_link.clone(),
+            )
+        })
     };
     let stderr_handle = if tty {
         None
     } else {
-        child
-            .stderr
-            .take()
-            .map(|src| relay(src, io::stderr(), "stderr", queue.clone()))
+        child.stderr.take().map(|src| {
+            relay(
+                src,
+                io::stderr(),
+                "stderr",
+                queue.clone(),
+                core_link.clone(),
+            )
+        })
     };
 
     let status = child.wait();
@@ -265,9 +368,26 @@ pub fn run_proxy(options: &ProxyOptions) -> ProxyOutcome {
     };
     recording_failures += queue_failures;
 
+    let interrupted = interrupted.load(std::sync::atomic::Ordering::Relaxed);
     let exit_code = match status {
         Ok(status) => status.code().unwrap_or(1),
         Err(_) => 1,
+    };
+    // All relay threads have joined, so every chunk was offered.
+    // Finishing waits for the Core worker to flush the queue and
+    // send the exit notification.
+    let core_dropped_chunks = match core_link {
+        Some(link) => {
+            let dropped = link.dropped_chunks();
+            match Arc::try_unwrap(link) {
+                Ok(link) => {
+                    link.finish(exit_code);
+                    dropped
+                }
+                Err(link) => link.dropped_chunks(),
+            }
+        }
+        None => 0,
     };
     let outcome = ProxyOutcome {
         exit_code,
@@ -278,6 +398,9 @@ pub fn run_proxy(options: &ProxyOptions) -> ProxyOutcome {
         dropped_records,
         recording_failures,
         tty_inherited: tty,
+        core_connected,
+        core_dropped_chunks,
+        interrupted,
     };
     record_end(store.as_ref(), options, &outcome, &mut recording_failures);
     ProxyOutcome {
@@ -317,6 +440,7 @@ fn relay<R: Read + Send + 'static, W: Write + Send + 'static>(
     mut dst: W,
     stream: &'static str,
     queue: Option<Arc<Mutex<ChunkQueue>>>,
+    core_link: Option<Arc<CoreLink>>,
 ) -> thread::JoinHandle<u64> {
     thread::spawn(move || {
         let mut total: u64 = 0;
@@ -334,6 +458,9 @@ fn relay<R: Read + Send + 'static, W: Write + Send + 'static>(
                         if let Ok(mut queue) = queue.lock() {
                             queue.offer(stream, buf[..n].to_vec());
                         }
+                    }
+                    if let Some(link) = &core_link {
+                        link.offer(stream, &buf[..n]);
                     }
                 }
                 Err(_) => break,
@@ -436,6 +563,24 @@ mod tests {
         let outcome = run_proxy(&options);
         assert_eq!(outcome.exit_code, 0);
         assert!(outcome.recording_failures > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absent_core_degrades_to_file_observation() {
+        if !pwsh_available() {
+            return;
+        }
+        let dir = temp_dir("nocore");
+        let mut options = ProxyOptions::new("Write-Output 'ok'; exit 0", "exec-test-nocore");
+        options.data_dir = Some(dir.clone());
+        options.relay_stdin = false;
+        options.core_pipe = Some(r"\\.\pipe\termlink-core-absent-runner-test".to_string());
+        let outcome = run_proxy(&options);
+        assert_eq!(outcome.exit_code, 0);
+        assert!(!outcome.core_connected);
+        let store = DataStore::new(&dir, "reader");
+        assert!(!store.read_chunks("exec-test-nocore").unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -15,6 +15,7 @@
 //! deterministic non-destructive registration (`registration`)
 //! and Windows job-object containment (`job`).
 
+pub mod core_link;
 pub mod hook;
 pub mod job;
 pub mod json;

@@ -1,0 +1,323 @@
+//! Automatic tab aggregation for Codex sessions (design v2.1
+//! section 5.1, review 1788 finding 5).
+//!
+//! Codex executions register themselves as sessions; turning every
+//! short-lived command into its own tab would flood the tab bar
+//! and steal attention. Aggregation is therefore a pure function
+//! over the ledger:
+//!
+//! - Human sessions are always their own tab.
+//! - Codex sessions group by (project, Codex thread). When the
+//!   thread id is unknown they group by project alone.
+//! - A group with a running session is always visible; running
+//!   sessions are never folded away.
+//! - A finished-only group whose latest session was short-lived
+//!   is folded into history (counted, not shown as a tab), unless
+//!   it is among the most recent finished tabs kept visible.
+//! - Session ids listed per tab are capped; the rest are counted
+//!   as folded.
+//!
+//! The GUI (N3) renders these groups and must not move focus when
+//! a group appears. Numeric defaults are provisional (not yet
+//! finalised with the user) and live in `TabConfig` so M7 settings
+//! can expose them later.
+
+use std::collections::BTreeMap;
+
+use termlink_core::json::{encode_object, JsonValue};
+
+use crate::ledger::{SessionKind, SessionRecord, SessionState};
+
+#[derive(Debug, Clone, Copy)]
+pub struct TabConfig {
+    /// Finished sessions shorter than this count as short-lived.
+    /// Provisional default: 5 seconds.
+    pub short_lived_ms: i64,
+    /// Finished-only tabs kept visible, most recent first.
+    /// Provisional default: 20.
+    pub max_finished_tabs: usize,
+    /// Session ids listed per tab; older ones fold into a count.
+    /// Provisional default: 50.
+    pub max_sessions_per_tab: usize,
+}
+
+impl Default for TabConfig {
+    fn default() -> Self {
+        TabConfig {
+            short_lived_ms: 5_000,
+            max_finished_tabs: 20,
+            max_sessions_per_tab: 50,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabGroup {
+    pub tab_id: String,
+    pub kind: SessionKind,
+    pub project_id: String,
+    pub codex_thread_id: String,
+    /// Visible session ids, oldest first, capped by config.
+    pub session_ids: Vec<String>,
+    pub running_count: usize,
+    pub latest_session_id: String,
+    /// Sessions folded into history instead of listed.
+    pub folded_count: usize,
+    /// True when this group should appear as a tab. Folded
+    /// finished-only groups are reported with `visible=false` so
+    /// the GUI can show a history count without a tab.
+    pub visible: bool,
+    pub latest_activity_ms: i64,
+}
+
+impl TabGroup {
+    pub fn to_line(&self) -> String {
+        encode_object(&[
+            ("tab_id", JsonValue::Str(self.tab_id.clone())),
+            ("kind", JsonValue::Str(self.kind.as_str().into())),
+            ("project_id", JsonValue::Str(self.project_id.clone())),
+            (
+                "codex_thread_id",
+                JsonValue::Str(self.codex_thread_id.clone()),
+            ),
+            ("session_ids", JsonValue::Str(self.session_ids.join(","))),
+            ("running_count", JsonValue::Int(self.running_count as i64)),
+            (
+                "latest_session_id",
+                JsonValue::Str(self.latest_session_id.clone()),
+            ),
+            ("folded_count", JsonValue::Int(self.folded_count as i64)),
+            ("visible", JsonValue::Bool(self.visible)),
+            (
+                "latest_activity_ms",
+                JsonValue::Int(self.latest_activity_ms),
+            ),
+        ])
+    }
+}
+
+fn activity_ms(record: &SessionRecord) -> i64 {
+    if record.finished_ms > 0 {
+        record.finished_ms
+    } else {
+        record.created_ms
+    }
+}
+
+fn is_short_lived(record: &SessionRecord, config: &TabConfig) -> bool {
+    record.state != SessionState::Running
+        && record.finished_ms > 0
+        && record.finished_ms - record.created_ms < config.short_lived_ms
+}
+
+/// Aggregate ledger records into tab groups, most recently active
+/// first. Pure: the same ledger always yields the same tabs, so
+/// GUI reconnects see a stable tab space.
+pub fn aggregate_tabs(records: &[SessionRecord], config: &TabConfig) -> Vec<TabGroup> {
+    // BTreeMap keeps group iteration deterministic.
+    let mut groups: BTreeMap<String, Vec<&SessionRecord>> = BTreeMap::new();
+    for record in records {
+        let key = match record.kind {
+            SessionKind::Human => format!("human:{}", record.session_id),
+            SessionKind::Codex => {
+                if record.codex_thread_id.is_empty() {
+                    format!("codex:{}:", record.project_id)
+                } else {
+                    format!("codex:{}:{}", record.project_id, record.codex_thread_id)
+                }
+            }
+        };
+        groups.entry(key).or_default().push(record);
+    }
+
+    let mut tabs: Vec<TabGroup> = groups
+        .into_iter()
+        .map(|(tab_id, mut sessions)| {
+            sessions.sort_by_key(|record| record.created_ms);
+            let first = sessions[0];
+            let latest = sessions
+                .iter()
+                .max_by_key(|record| activity_ms(record))
+                .copied()
+                .unwrap_or(first);
+            let running_count = sessions
+                .iter()
+                .filter(|record| record.state == SessionState::Running)
+                .count();
+            // Running sessions are always listed; finished ones
+            // fill the remaining slots from the most recent side.
+            let mut listed: Vec<&SessionRecord> = sessions
+                .iter()
+                .filter(|record| record.state == SessionState::Running)
+                .copied()
+                .collect();
+            let mut finished: Vec<&SessionRecord> = sessions
+                .iter()
+                .filter(|record| record.state != SessionState::Running)
+                .copied()
+                .collect();
+            finished.sort_by_key(|record| std::cmp::Reverse(activity_ms(record)));
+            for record in finished {
+                if listed.len() >= config.max_sessions_per_tab {
+                    break;
+                }
+                listed.push(record);
+            }
+            listed.sort_by_key(|record| record.created_ms);
+            let folded_count = sessions.len() - listed.len();
+            TabGroup {
+                tab_id,
+                kind: first.kind,
+                project_id: first.project_id.clone(),
+                codex_thread_id: first.codex_thread_id.clone(),
+                session_ids: listed
+                    .iter()
+                    .map(|record| record.session_id.clone())
+                    .collect(),
+                running_count,
+                latest_session_id: latest.session_id.clone(),
+                folded_count,
+                // Provisional visibility; finished-only short-lived
+                // groups are folded below once recency is known.
+                visible: true,
+                latest_activity_ms: activity_ms(latest),
+            }
+        })
+        .collect();
+
+    // Fold finished-only short-lived Codex groups beyond the most
+    // recent finished tabs. Human tabs and groups with a running
+    // or long-lived latest session always stay visible.
+    let mut finished_visible = 0usize;
+    let mut by_recency: Vec<usize> = (0..tabs.len()).collect();
+    by_recency.sort_by_key(|&index| std::cmp::Reverse(tabs[index].latest_activity_ms));
+    for index in by_recency {
+        let tab = &tabs[index];
+        if tab.kind != SessionKind::Codex || tab.running_count > 0 {
+            continue;
+        }
+        let latest_short = records
+            .iter()
+            .find(|record| record.session_id == tab.latest_session_id)
+            .map(|record| is_short_lived(record, config))
+            .unwrap_or(false);
+        if !latest_short {
+            continue;
+        }
+        finished_visible += 1;
+        if finished_visible > config.max_finished_tabs {
+            tabs[index].visible = false;
+            tabs[index].folded_count += tabs[index].session_ids.len();
+            tabs[index].session_ids.clear();
+        }
+    }
+
+    tabs.sort_by_key(|tab| std::cmp::Reverse(tab.latest_activity_ms));
+    tabs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn codex(id: &str, thread: &str, created: i64, finished: i64) -> SessionRecord {
+        SessionRecord {
+            session_id: id.into(),
+            kind: SessionKind::Codex,
+            project_id: "proj".into(),
+            state: if finished > 0 {
+                SessionState::Exited
+            } else {
+                SessionState::Running
+            },
+            cwd: String::new(),
+            command: "ls".into(),
+            rewritten_command: String::new(),
+            execution_id: format!("exec-{id}"),
+            codex_thread_id: thread.into(),
+            created_ms: created,
+            finished_ms: finished,
+            exit_code: if finished > 0 { Some(0) } else { None },
+            lease_owner: "codex".into(),
+        }
+    }
+
+    #[test]
+    fn same_thread_aggregates_into_one_tab() {
+        let records = vec![
+            codex("s1", "t1", 0, 100),
+            codex("s2", "t1", 200, 300),
+            codex("s3", "t2", 400, 0),
+        ];
+        let tabs = aggregate_tabs(&records, &TabConfig::default());
+        assert_eq!(tabs.len(), 2);
+        let t1 = tabs.iter().find(|t| t.codex_thread_id == "t1").unwrap();
+        assert_eq!(t1.session_ids, vec!["s1", "s2"]);
+        assert!(t1.visible);
+        let t2 = tabs.iter().find(|t| t.codex_thread_id == "t2").unwrap();
+        assert_eq!(t2.running_count, 1);
+    }
+
+    #[test]
+    fn short_lived_finished_groups_fold_beyond_cap() {
+        let config = TabConfig {
+            max_finished_tabs: 2,
+            ..TabConfig::default()
+        };
+        let records: Vec<SessionRecord> = (0..5)
+            .map(|i| codex(&format!("s{i}"), &format!("t{i}"), i * 1000, i * 1000 + 100))
+            .collect();
+        let tabs = aggregate_tabs(&records, &config);
+        let visible = tabs.iter().filter(|t| t.visible).count();
+        assert_eq!(visible, 2);
+        // Most recent stay visible.
+        assert!(tabs
+            .iter()
+            .filter(|t| t.visible)
+            .all(|t| t.latest_activity_ms >= 3100));
+        assert!(tabs
+            .iter()
+            .filter(|t| !t.visible)
+            .all(|t| t.session_ids.is_empty() && t.folded_count == 1));
+    }
+
+    #[test]
+    fn running_and_long_lived_never_fold() {
+        let config = TabConfig {
+            max_finished_tabs: 0,
+            ..TabConfig::default()
+        };
+        let records = vec![
+            codex("run", "t1", 0, 0),
+            codex("long", "t2", 0, 60_000),
+            codex("short", "t3", 0, 100),
+        ];
+        let tabs = aggregate_tabs(&records, &config);
+        let by_thread = |thread: &str| {
+            tabs.iter()
+                .find(|t| t.codex_thread_id == thread)
+                .unwrap()
+                .visible
+        };
+        assert!(by_thread("t1"));
+        assert!(by_thread("t2"));
+        assert!(!by_thread("t3"));
+    }
+
+    #[test]
+    fn session_listing_is_capped_with_folded_count() {
+        let config = TabConfig {
+            max_sessions_per_tab: 3,
+            ..TabConfig::default()
+        };
+        let records: Vec<SessionRecord> = (0..6)
+            .map(|i| codex(&format!("s{i}"), "t1", i * 10_000, i * 10_000 + 9_000))
+            .collect();
+        let tabs = aggregate_tabs(&records, &config);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].session_ids.len(), 3);
+        assert_eq!(tabs[0].folded_count, 3);
+        // Most recent finished sessions are the listed ones.
+        assert_eq!(tabs[0].session_ids, vec!["s3", "s4", "s5"]);
+    }
+}

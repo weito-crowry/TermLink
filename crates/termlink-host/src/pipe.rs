@@ -19,13 +19,27 @@ use std::path::Path;
 /// role authentication are what separate callers, not the name.
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\termlink-core-v1";
 
-/// Account Codex sandbox commands run as (measured in X1). The
-/// name can be overridden for environments where it differs.
-pub fn sandbox_account_name() -> String {
-    std::env::var("TERMLINK_SANDBOX_USER")
-        .ok()
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "CodexSandboxOffline".to_string())
+/// Candidate accounts Codex sandbox commands may run as. X1
+/// measured `CodexSandboxOffline`; the online variant is tried
+/// next so an environment change degrades to detection instead
+/// of silently losing Proxy connectivity. The first account
+/// that resolves wins: the ACL never grants more than one
+/// sandbox account, and never a broad group.
+pub fn sandbox_account_candidates(override_name: Option<&str>) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(name) = override_name.filter(|name| !name.trim().is_empty()) {
+        candidates.push(name.trim().to_string());
+    }
+    for name in ["CodexSandboxOffline", "CodexSandboxOnline"] {
+        if !candidates.iter().any(|existing| existing == name) {
+            candidates.push(name.to_string());
+        }
+    }
+    candidates
+}
+
+fn sandbox_account_candidates_from_env() -> Vec<String> {
+    sandbox_account_candidates(std::env::var("TERMLINK_SANDBOX_USER").ok().as_deref())
 }
 
 /// Build the pipe security descriptor SDDL. Pure function so the
@@ -115,6 +129,10 @@ pub struct PipeListener {
     sddl: String,
     first: bool,
     pub sandbox_detected: bool,
+    /// Detected sandbox account name (never its SID), for
+    /// diagnostics. Empty when undetected; Proxy connections
+    /// then degrade to file observation.
+    pub sandbox_account: String,
 }
 
 impl PipeListener {
@@ -123,13 +141,22 @@ impl PipeListener {
         {
             let current_sid = current_user_sid()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "cannot read own SID"))?;
-            let sandbox_sid = lookup_account_sid(&sandbox_account_name());
+            let mut sandbox_sid = None;
+            let mut sandbox_account = String::new();
+            for candidate in sandbox_account_candidates_from_env() {
+                if let Some(sid) = lookup_account_sid(&candidate) {
+                    sandbox_sid = Some(sid);
+                    sandbox_account = candidate;
+                    break;
+                }
+            }
             let sandbox_detected = sandbox_sid.is_some();
             Ok(PipeListener {
                 name: name.to_string(),
                 sddl: pipe_sddl(&current_sid, sandbox_sid.as_deref()),
                 first: true,
                 sandbox_detected,
+                sandbox_account,
             })
         }
         #[cfg(not(windows))]
@@ -644,6 +671,26 @@ fn lookup_account_sid(account: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_candidates_are_ordered_and_deduplicated() {
+        assert_eq!(
+            sandbox_account_candidates(None),
+            vec!["CodexSandboxOffline", "CodexSandboxOnline"]
+        );
+        assert_eq!(
+            sandbox_account_candidates(Some("CustomSandbox")),
+            vec!["CustomSandbox", "CodexSandboxOffline", "CodexSandboxOnline"]
+        );
+        assert_eq!(
+            sandbox_account_candidates(Some("CodexSandboxOnline")),
+            vec!["CodexSandboxOnline", "CodexSandboxOffline"]
+        );
+        assert_eq!(
+            sandbox_account_candidates(Some("  ")),
+            vec!["CodexSandboxOffline", "CodexSandboxOnline"]
+        );
+    }
 
     #[test]
     fn sddl_is_minimum_acl() {

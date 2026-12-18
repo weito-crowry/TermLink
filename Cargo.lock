@@ -2878,6 +2878,7 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "termlink-core",
+ "termlink-proxy",
  "termlink-terminal",
  "windows-sys 0.59.0",
 ]

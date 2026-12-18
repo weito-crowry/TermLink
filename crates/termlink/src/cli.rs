@@ -110,6 +110,28 @@ pub fn run_proxy_role(args: &[String]) -> i32 {
     if let Some(cwd) = args.flag("--cwd") {
         options.cwd = Some(PathBuf::from(cwd));
     }
+    // Core link (N2): on by default so Codex executions register
+    // as automatic tabs when Core is running; absence degrades
+    // to file observation. The hook rewrite does not pass these
+    // flags, keeping the trusted definition stable.
+    options.core_pipe =
+        if args.has("--no-core") || std::env::var("TERMLINK_CORE").as_deref() == Ok("off") {
+            None
+        } else if let Some(pipe) = args.flag("--core-pipe") {
+            Some(pipe)
+        } else if let Ok(pipe) = std::env::var("TERMLINK_CORE_PIPE") {
+            if pipe.is_empty() {
+                Some(termlink_proxy::core_link::DEFAULT_CORE_PIPE.to_string())
+            } else {
+                Some(pipe)
+            }
+        } else {
+            Some(termlink_proxy::core_link::DEFAULT_CORE_PIPE.to_string())
+        };
+    options.codex_thread_id = args
+        .flag("--codex-thread-id")
+        .or_else(|| std::env::var("CODEX_THREAD_ID").ok())
+        .unwrap_or_default();
     let outcome = run_proxy(&options);
     outcome.exit_code
 }

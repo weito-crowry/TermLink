@@ -79,6 +79,10 @@ pub struct SessionRecord {
     pub command: String,
     pub rewritten_command: String,
     pub execution_id: String,
+    /// Codex thread identity for automatic-tab aggregation
+    /// (design section 5.1). Empty for human sessions and when
+    /// the Proxy could not determine it.
+    pub codex_thread_id: String,
     pub created_ms: i64,
     pub finished_ms: i64,
     pub exit_code: Option<i64>,
@@ -102,6 +106,10 @@ impl SessionRecord {
                 JsonValue::Str(self.rewritten_command.clone()),
             ),
             ("execution_id", JsonValue::Str(self.execution_id.clone())),
+            (
+                "codex_thread_id",
+                JsonValue::Str(self.codex_thread_id.clone()),
+            ),
             ("created_ms", JsonValue::Int(self.created_ms)),
             ("finished_ms", JsonValue::Int(self.finished_ms)),
             (
@@ -138,6 +146,7 @@ impl SessionRecord {
             command: get_str("command"),
             rewritten_command: get_str("rewritten_command"),
             execution_id: get_str("execution_id"),
+            codex_thread_id: get_str("codex_thread_id"),
             created_ms: get_int("created_ms"),
             finished_ms: get_int("finished_ms"),
             exit_code: object.get("exit_code").and_then(|value| value.as_int()),
@@ -232,6 +241,7 @@ mod tests {
             command: "Write-Output '日本語'".into(),
             rewritten_command: "termlink proxy --command ...".into(),
             execution_id: "exec-1".into(),
+            codex_thread_id: "thread-1".into(),
             created_ms: 100,
             finished_ms: 0,
             exit_code: None,

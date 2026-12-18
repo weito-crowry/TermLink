@@ -30,3 +30,7 @@ windows-sys = { version = "0.59", features = [
 # because pipe.rs and job.rs need documented Win32 FFI calls.
 # Unsafe is confined to those modules.
 unsafe_code = "allow"
+
+[dev-dependencies]
+# N2 integration test drives the real Proxy against Core.
+termlink-proxy = { path = "../termlink-proxy" }

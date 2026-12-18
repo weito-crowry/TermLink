@@ -20,10 +20,38 @@ pub struct JobGuard {
     handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
+// SAFETY: the job handle is only used for TerminateJobObject
+// (thread-safe) and closed exactly once on drop; sharing the
+// guard through Arc between the runner and control threads does
+// not race on Rust-side state.
+#[cfg(windows)]
+unsafe impl Send for JobGuard {}
+#[cfg(windows)]
+unsafe impl Sync for JobGuard {}
+
 impl JobGuard {
     /// Create a kill-on-close job and assign `pid` to it.
     /// Returns `None` when containment is unavailable; execution
     /// continues without it rather than failing the command.
+    /// Terminate the whole contained tree with `exit_code`
+    /// (GUI interrupt path, experiment X2: the proxy normalises
+    /// the interrupted exit to 130 and records the cause).
+    pub fn terminate(&self, exit_code: u32) -> bool {
+        #[cfg(windows)]
+        {
+            // SAFETY: handle is live for the guard's lifetime.
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.handle, exit_code)
+                    != windows_sys::Win32::Foundation::FALSE
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = exit_code;
+            false
+        }
+    }
+
     pub fn contain(pid: u32) -> Option<JobGuard> {
         #[cfg(windows)]
         {

@@ -20,6 +20,7 @@ pub mod ledger;
 pub mod pipe;
 pub mod protocol;
 pub mod server;
+pub mod tabs;
 pub mod vt;
 
 pub use client::{ensure_core, CoreClient};
@@ -27,4 +28,5 @@ pub use ledger::{SessionKind, SessionRecord, SessionState};
 pub use pipe::DEFAULT_PIPE_NAME;
 pub use protocol::{Role, PROTOCOL_VERSION};
 pub use server::{run_core, CoreOptions, CoreOutcome};
+pub use tabs::{aggregate_tabs, TabConfig, TabGroup};
 pub use vt::{GridSnapshot, SnapshotBundle, VtState};
