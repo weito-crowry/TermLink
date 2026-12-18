@@ -3600,10 +3600,6 @@ impl App {
                     .map(|tab| tab.grid_text().contains("SECOND-TAB-MARKER"))
                     .unwrap_or(false);
                 if second_ok {
-                    let isolated = !self.grid_contains("SECOND-TAB-MARKER");
-                    let st = self.selftest.as_mut().unwrap();
-                    st.record("second_tab_output", true);
-                    st.record("tab_isolation", isolated);
                     // M4: history capture from the shell inbox,
                     // then explicit re-run of the Japanese
                     // command into the second tab.
@@ -3617,7 +3613,20 @@ impl App {
                         .iter()
                         .find(|record| record.command.contains("日本語"))
                         .cloned();
+                    // The shell inbox is written from the prompt
+                    // hook, which can lag the visible output.
+                    // Poll until the records land or we time out
+                    // instead of sampling once (M8 release check
+                    // found this flaky on a clean data directory).
+                    if (!captured || japanese.is_none())
+                        && !self.selftest.as_ref().unwrap().timed_out(20)
+                    {
+                        return;
+                    }
+                    let isolated = !self.grid_contains("SECOND-TAB-MARKER");
                     let st = self.selftest.as_mut().unwrap();
+                    st.record("second_tab_output", true);
+                    st.record("tab_isolation", isolated);
                     st.record("history_capture", captured);
                     st.record("history_japanese_record", japanese.is_some());
                     match japanese {

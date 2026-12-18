@@ -1,5 +1,6 @@
 # Rust build output
 /target/
+/target-*/
 *.rs.bk
 
 # Local secrets and environment files
@@ -15,3 +16,6 @@
 # Windows-generated files
 Thumbs.db
 Desktop.ini
+
+# Distribution packages
+/dist/
