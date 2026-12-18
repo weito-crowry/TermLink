@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 
-use termlink_core::json::{encode_object, JsonValue};
+use termlink_core::json::{decode_object, encode_object, JsonValue};
 
 use crate::ledger::{SessionKind, SessionRecord, SessionState};
 
@@ -93,6 +93,42 @@ impl TabGroup {
                 JsonValue::Int(self.latest_activity_ms),
             ),
         ])
+    }
+}
+
+impl TabGroup {
+    pub fn from_line(line: &str) -> Option<TabGroup> {
+        let object = decode_object(line).ok()?;
+        let get_str = |key: &str| {
+            object
+                .get(key)
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let get_int = |key: &str| {
+            object
+                .get(key)
+                .and_then(|value| value.as_int())
+                .unwrap_or(0)
+        };
+        let session_ids = get_str("session_ids");
+        Some(TabGroup {
+            tab_id: get_str("tab_id"),
+            kind: SessionKind::parse(&get_str("kind"))?,
+            project_id: get_str("project_id"),
+            codex_thread_id: get_str("codex_thread_id"),
+            session_ids: if session_ids.is_empty() {
+                Vec::new()
+            } else {
+                session_ids.split(',').map(|id| id.to_string()).collect()
+            },
+            running_count: get_int("running_count").max(0) as usize,
+            latest_session_id: get_str("latest_session_id"),
+            folded_count: get_int("folded_count").max(0) as usize,
+            visible: matches!(object.get("visible"), Some(JsonValue::Bool(true))),
+            latest_activity_ms: get_int("latest_activity_ms"),
+        })
     }
 }
 

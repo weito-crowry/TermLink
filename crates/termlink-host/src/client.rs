@@ -4,6 +4,7 @@
 //! GUI side starts Core; a sandbox-side Proxy must not, because
 //! a Core it spawns would inherit sandbox restrictions.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -21,6 +22,7 @@ pub struct CoreClient {
     reader: File,
     writer: File,
     next_id: i64,
+    pending_events: VecDeque<JsonObject>,
     pub sandbox_detected: bool,
 }
 
@@ -32,6 +34,7 @@ impl CoreClient {
             reader: file,
             writer,
             next_id: 1,
+            pending_events: VecDeque::new(),
             sandbox_detected: false,
         };
         write_frame(
@@ -55,11 +58,9 @@ impl CoreClient {
         Ok(client)
     }
 
-    /// Send one request and wait for its response, skipping any
-    /// subscription events that arrive first. Events skipped here
-    /// are returned through `drain_events` on the next call is
-    /// not guaranteed; subscribers that care about every chunk
-    /// should read frames on a dedicated connection (N3).
+    /// Send one request and wait for its response. Subscription
+    /// events that arrive first are queued and returned by
+    /// `drain_events` / `read_event`, never dropped.
     pub fn request(
         &mut self,
         method: &str,
@@ -77,6 +78,10 @@ impl CoreClient {
         loop {
             let response = read_frame(&mut self.reader)?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "core closed"))?;
+            if field_str(&response, "type") == "event" {
+                self.pending_events.push_back(response);
+                continue;
+            }
             if field_str(&response, "type") == "response" && field_int(&response, "id") == id {
                 if matches!(response.get("ok"), Some(JsonValue::Bool(true))) {
                     return Ok(response);
@@ -89,8 +94,16 @@ impl CoreClient {
         }
     }
 
+    /// Events queued while waiting for a response.
+    pub fn drain_events(&mut self) -> Vec<JsonObject> {
+        self.pending_events.drain(..).collect()
+    }
+
     /// Read the next subscription event frame. Blocks.
     pub fn read_event(&mut self) -> io::Result<Option<JsonObject>> {
+        if let Some(event) = self.pending_events.pop_front() {
+            return Ok(Some(event));
+        }
         loop {
             let frame = read_frame(&mut self.reader)?;
             match frame {

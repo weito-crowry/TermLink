@@ -14,12 +14,15 @@
 pub mod keys;
 pub mod paste;
 pub mod session;
+pub mod view;
 pub mod widget;
 
+pub use alacritty_terminal::index::{Point, Side};
 pub use alacritty_terminal::selection::SelectionType;
 pub use alacritty_terminal::term::TermMode;
 pub use keys::encode_key;
 pub use session::{Session, SessionConfig};
+pub use view::ViewSession;
 
 /// Terminal session dimensions, in character cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

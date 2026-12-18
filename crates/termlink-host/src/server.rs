@@ -107,18 +107,13 @@ impl CoreState {
     }
 
     fn broadcast(&mut self, session_id: &str, frame: EventFrame) {
-        // Lifecycle events also go to global ("*") subscribers so
-        // the GUI learns about automatic Codex tabs without
-        // polling. Chunk events stay per-session only.
-        let lifecycle = frame.iter().any(|(key, value)| {
-            key == "event"
-                && matches!(
-                    value.as_str(),
-                    Some("session_registered") | Some("session_state")
-                )
-        });
+        // Global ("*") subscribers receive every event, chunks
+        // included: the GUI (N3) holds one event connection for
+        // the whole tab space and deduplicates chunks by
+        // sequence number against snapshots. Per-session
+        // subscribers receive only their session.
         self.subscribers.retain(|subscriber| {
-            if subscriber.session_id != session_id && !(lifecycle && subscriber.session_id == "*") {
+            if subscriber.session_id != session_id && subscriber.session_id != "*" {
                 return true;
             }
             subscriber.tx.send(frame.clone()).is_ok()

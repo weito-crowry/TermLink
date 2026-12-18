@@ -1,28 +1,317 @@
 //! TermLink GUI: projects, tabs and terminal sessions.
 //!
-//! A project groups tabs (R02); each tab is one pwsh session under
-//! ConPTY. M2 built the foundation (project/tab skeleton, session
-//! management, rendering, key encoding, IME). M3 adds the menu
-//! bar, text selection, copy/paste with multi-line confirmation,
-//! scrollback display and simple search. Shell integration and
-//! history UI are M4, and tab-state persistence arrives with M4.
+//! A project groups tabs (R02). Since N3 human tabs are owned
+//! by Core and rendered from a local mirror, so they survive
+//! GUI restarts; Codex executions appear as automatic tabs in
+//! the same tab space without stealing focus. When Core is
+//! unreachable the GUI degrades to local ConPTY sessions.
+//! Lease acquisition and GUI stdin/interrupt for Codex tabs
+//! are N4; typing into a Codex tab is refused until then.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use eframe::egui;
 use termlink_terminal::paste::{confirmed_paste_bytes, prepare_paste, PasteAction};
 use termlink_terminal::session::SessionConfig;
 use termlink_terminal::widget;
-use termlink_terminal::{encode_key, SelectionType, Session, TermMode, TerminalSize};
+use termlink_host::{SessionKind, SessionRecord, SessionState, SnapshotBundle, TabGroup};
+use termlink_terminal::{
+    encode_key, Point, SelectionType, Session, Side, TermMode, TerminalSize, ViewSession,
+};
 
+use crate::core_gui::{CoreCommand, CoreEvent, CoreLink};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabKind {
+    Human,
+    Codex,
+}
+
+enum Backend {
+    Local(Session),
+    Remote(ViewSession),
+}
+
+/// One tab in the shared human/Codex tab space. Remote tabs
+/// mirror a Core-owned session; local tabs are the degraded
+/// fallback when Core is unreachable.
 struct Tab {
     title: String,
-    session: Session,
+    kind: TabKind,
+    /// Core tab group id (`human:<id>` / `codex:<project>:<thread>`).
+    tab_id: String,
+    /// Session currently shown (latest of the group for Codex).
+    session_id: Option<String>,
+    session_ids: Vec<String>,
+    #[allow(dead_code)]
+    project_id: String,
+    cwd: Option<PathBuf>,
+    state: String,
+    exit_code: Option<i64>,
+    command: String,
+    backend: Backend,
+    commands: Option<Sender<CoreCommand>>,
+    last_size: TerminalSize,
+    summary_pending: Option<String>,
+}
+
+impl Tab {
+    fn local(title: String, session: Session, cwd: Option<PathBuf>) -> Tab {
+        Tab {
+            title,
+            kind: TabKind::Human,
+            tab_id: String::new(),
+            session_id: None,
+            session_ids: Vec::new(),
+            project_id: String::new(),
+            cwd,
+            state: "running".into(),
+            exit_code: None,
+            command: String::new(),
+            backend: Backend::Local(session),
+            commands: None,
+            last_size: TerminalSize::default(),
+            summary_pending: None,
+        }
+    }
+
+    fn remote(
+        title: String,
+        kind: TabKind,
+        tab_id: String,
+        session_id: String,
+        project_id: String,
+        cwd: Option<PathBuf>,
+        commands: Sender<CoreCommand>,
+    ) -> Tab {
+        Tab {
+            title,
+            kind,
+            tab_id,
+            session_ids: vec![session_id.clone()],
+            session_id: Some(session_id),
+            project_id,
+            cwd,
+            state: "running".into(),
+            exit_code: None,
+            command: String::new(),
+            backend: Backend::Remote(ViewSession::new(TerminalSize::default())),
+            commands: Some(commands),
+            last_size: TerminalSize::default(),
+            summary_pending: None,
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.state == "running"
+    }
+
+    fn pump(&mut self) {
+        if let Backend::Local(session) = &mut self.backend {
+            session.pump();
+            if !session.is_running() && self.state == "running" {
+                self.state = "exited".into();
+                self.exit_code = session.exit_code().map(|code| code as i64);
+            }
+        }
+    }
+
+    fn write_str(&mut self, text: &str) {
+        self.write_bytes(text.as_bytes());
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        match &mut self.backend {
+            Backend::Local(session) => session.write_bytes(bytes),
+            Backend::Remote(_) => {
+                // Codex input needs the N4 lease; never mix input
+                // silently into a Codex execution.
+                if self.kind == TabKind::Human {
+                    if let (Some(commands), Some(session_id)) =
+                        (&self.commands, &self.session_id)
+                    {
+                        let _ = commands.send(CoreCommand::Input {
+                            session_id: session_id.clone(),
+                            data: bytes.to_vec(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn resize(&mut self, size: TerminalSize) {
+        match &mut self.backend {
+            Backend::Local(session) => session.resize(size),
+            Backend::Remote(view) => {
+                view.resize(size);
+                if size != self.last_size {
+                    if let (Some(commands), Some(session_id)) =
+                        (&self.commands, &self.session_id)
+                    {
+                        let _ = commands.send(CoreCommand::Resize {
+                            session_id: session_id.clone(),
+                            cols: size.columns,
+                            rows: size.rows,
+                        });
+                    }
+                }
+            }
+        }
+        self.last_size = size;
+    }
+
+    fn size(&self) -> TerminalSize {
+        match &self.backend {
+            Backend::Local(session) => session.size(),
+            Backend::Remote(view) => view.size(),
+        }
+    }
+
+    fn mode(&self) -> TermMode {
+        match &self.backend {
+            Backend::Local(session) => session.mode(),
+            Backend::Remote(view) => view.mode(),
+        }
+    }
+
+    fn display_offset(&self) -> usize {
+        match &self.backend {
+            Backend::Local(session) => session.display_offset(),
+            Backend::Remote(view) => view.display_offset(),
+        }
+    }
+
+    fn history_size(&self) -> usize {
+        match &self.backend {
+            Backend::Local(session) => session.history_size(),
+            Backend::Remote(view) => view.history_size(),
+        }
+    }
+
+    fn scroll_lines(&mut self, delta: i32) -> usize {
+        match &mut self.backend {
+            Backend::Local(session) => session.scroll_lines(delta),
+            Backend::Remote(view) => view.scroll_lines(delta),
+        }
+    }
+
+    fn scroll_page(&mut self, up: bool) -> usize {
+        match &mut self.backend {
+            Backend::Local(session) => session.scroll_page(up),
+            Backend::Remote(view) => view.scroll_page(up),
+        }
+    }
+
+    fn scroll_top(&mut self) -> usize {
+        match &mut self.backend {
+            Backend::Local(session) => session.scroll_top(),
+            Backend::Remote(view) => view.scroll_top(),
+        }
+    }
+
+    fn scroll_bottom(&mut self) {
+        match &mut self.backend {
+            Backend::Local(session) => session.scroll_bottom(),
+            Backend::Remote(view) => view.scroll_bottom(),
+        }
+    }
+
+    fn start_selection(
+        &mut self,
+        point: Point,
+        side: Side,
+        ty: SelectionType,
+    ) {
+        match &mut self.backend {
+            Backend::Local(session) => session.start_selection(point, side, ty),
+            Backend::Remote(view) => view.start_selection(point, side, ty),
+        }
+    }
+
+    fn update_selection(
+        &mut self,
+        point: Point,
+        side: Side,
+    ) {
+        match &mut self.backend {
+            Backend::Local(session) => session.update_selection(point, side),
+            Backend::Remote(view) => view.update_selection(point, side),
+        }
+    }
+
+    fn clear_selection(&mut self) {
+        match &mut self.backend {
+            Backend::Local(session) => session.clear_selection(),
+            Backend::Remote(view) => view.clear_selection(),
+        }
+    }
+
+    fn has_selection(&self) -> bool {
+        match &self.backend {
+            Backend::Local(session) => session.has_selection(),
+            Backend::Remote(view) => view.has_selection(),
+        }
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        match &self.backend {
+            Backend::Local(session) => session.selection_text(),
+            Backend::Remote(view) => view.selection_text(),
+        }
+    }
+
+    fn select_all(&mut self) {
+        match &mut self.backend {
+            Backend::Local(session) => session.select_all(),
+            Backend::Remote(view) => view.select_all(),
+        }
+    }
+
+    fn search(&mut self, needle: &str, before: Option<i32>) -> Option<i32> {
+        match &mut self.backend {
+            Backend::Local(session) => session.search(needle, before),
+            Backend::Remote(view) => view.search(needle, before),
+        }
+    }
+
+    fn bytes_received(&self) -> u64 {
+        match &self.backend {
+            Backend::Local(session) => session.bytes_received(),
+            Backend::Remote(view) => view.bytes_received(),
+        }
+    }
+
+    fn grid_text(&self) -> String {
+        match &self.backend {
+            Backend::Local(session) => session.grid_text(),
+            Backend::Remote(view) => view.grid_text(),
+        }
+    }
+
+    fn grid_lines(&self) -> Vec<String> {
+        match &self.backend {
+            Backend::Local(session) => session.grid_lines(),
+            Backend::Remote(view) => view.grid_lines(),
+        }
+    }
+
+    fn draw(&self, ui: &egui::Ui, rect: egui::Rect, ime_preedit: &str, cell_w: f32) {
+        match &self.backend {
+            Backend::Local(session) => {
+                widget::draw_session(ui, rect, session, ime_preedit, cell_w)
+            }
+            Backend::Remote(view) => widget::draw_view(ui, rect, view, ime_preedit, cell_w),
+        }
+    }
 }
 
 struct Project {
     name: String,
+    project_id: String,
     cwd: Option<PathBuf>,
     tabs: Vec<Tab>,
     active_tab: usize,
@@ -36,25 +325,6 @@ pub struct GuiOptions {
 
 pub fn run(options: GuiOptions) -> Result<(), String> {
     let selftest = options.selftest.clone();
-    if selftest.is_none() {
-        // Start Core on demand (N1). GUI sessions still live in
-        // this process until N3; Core presence is what later
-        // reconnect and Codex auto-tab work builds on. Failure
-        // is non-fatal: the GUI keeps working without Core.
-        std::thread::spawn(|| {
-            if let Ok(exe) = std::env::current_exe() {
-                let data_dir = std::env::var("LOCALAPPDATA")
-                    .ok()
-                    .filter(|dir| !dir.is_empty())
-                    .map(|dir| PathBuf::from(dir).join("TermLink").join("data"));
-                termlink_host::ensure_core(
-                    &exe,
-                    termlink_host::DEFAULT_PIPE_NAME,
-                    data_dir.as_deref(),
-                );
-            }
-        });
-    }
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 600.0])
@@ -65,6 +335,7 @@ pub fn run(options: GuiOptions) -> Result<(), String> {
         "termlink",
         native_options,
         Box::new(move |cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
             let font_loaded = widget::load_japanese_font(&cc.egui_ctx);
             let mut app = App::new(cc.egui_ctx.clone(), selftest.clone());
             app.font_loaded = font_loaded;
@@ -98,6 +369,20 @@ struct App {
     search_last_line: Option<i32>,
     search_status: Option<String>,
     wheel_remainder: f32,
+    core: Option<CoreLink>,
+    core_connected: bool,
+    core_status: String,
+    next_request_id: u64,
+    pending_creates: HashMap<u64, PendingCreate>,
+    hidden_tab_ids: HashSet<String>,
+    notice: Option<String>,
+}
+
+struct PendingCreate {
+    project_index: usize,
+    cwd: Option<PathBuf>,
+    summary: Option<String>,
+    focus: bool,
 }
 
 impl App {
@@ -121,24 +406,46 @@ impl App {
             search_last_line: None,
             search_status: None,
             wheel_remainder: 0.0,
+            core: None,
+            core_connected: false,
+            core_status: "Core 接続中".into(),
+            next_request_id: 1,
+            pending_creates: HashMap::new(),
+            hidden_tab_ids: HashSet::new(),
+            notice: None,
         };
-        app.add_project();
+        if app.selftest.is_some() {
+            app.core_status = "Core 未接続（selftest）".into();
+            app.add_project_local();
+        } else {
+            let ctx = app.ctx.clone();
+            app.core = Some(crate::core_gui::start(move || {
+                ctx.request_repaint();
+            }));
+            // Empty project until Core answers; existing Core
+            // sessions are restored from the tab space, and a
+            // first human tab is created only when none is live.
+            app.projects.push(Project {
+                name: "TermLink".into(),
+                project_id: "TermLink".into(),
+                cwd: std::env::var_os("USERPROFILE").map(PathBuf::from),
+                tabs: Vec::new(),
+                active_tab: 0,
+            });
+        }
         app
     }
 
-    fn spawn_tab(&mut self, cwd: Option<PathBuf>) -> Option<Tab> {
+    fn spawn_local_tab(&mut self, cwd: Option<PathBuf>) -> Option<Tab> {
         let ctx = self.ctx.clone();
         let config = SessionConfig {
-            cwd,
+            cwd: cwd.clone(),
             env: Vec::new(),
         };
         match Session::spawn(TerminalSize::default(), &config, move || {
             ctx.request_repaint();
         }) {
-            Ok(session) => Some(Tab {
-                title: "pwsh".to_string(),
-                session,
-            }),
+            Ok(session) => Some(Tab::local("pwsh".to_string(), session, cwd)),
             Err(e) => {
                 self.spawn_error = Some(e);
                 None
@@ -146,12 +453,13 @@ impl App {
         }
     }
 
-    fn add_project(&mut self) {
+    fn add_project_local(&mut self) {
         let cwd = std::env::var_os("USERPROFILE").map(PathBuf::from);
         let name = format!("Project {}", self.next_project_number);
         self.next_project_number += 1;
-        let tab = self.spawn_tab(cwd.clone());
+        let tab = self.spawn_local_tab(cwd.clone());
         self.projects.push(Project {
+            project_id: name.clone(),
             name,
             cwd,
             tabs: tab.into_iter().collect(),
@@ -160,33 +468,490 @@ impl App {
         self.active_project = self.projects.len() - 1;
     }
 
-    fn add_tab(&mut self) {
-        let cwd = self.projects[self.active_project].cwd.clone();
-        if let Some(tab) = self.spawn_tab(cwd) {
-            let project = &mut self.projects[self.active_project];
-            project.tabs.push(tab);
-            project.active_tab = project.tabs.len() - 1;
-        }
-    }
-
-    fn active_session_mut(&mut self) -> Option<&mut Session> {
-        let project = self.projects.get_mut(self.active_project)?;
-        project
-            .tabs
-            .get_mut(project.active_tab)
-            .map(|tab| &mut tab.session)
-    }
-
-    fn close_active_tab(&mut self) {
-        let project = &mut self.projects[self.active_project];
-        if project.tabs.is_empty() {
+    fn add_project(&mut self) {
+        if self.core.is_none() {
+            self.add_project_local();
             return;
         }
-        let index = project.active_tab.min(project.tabs.len() - 1);
-        project.tabs.remove(index);
+        let cwd = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let name = format!("Project {}", self.next_project_number);
+        self.next_project_number += 1;
+        self.projects.push(Project {
+            project_id: name.clone(),
+            name,
+            cwd: cwd.clone(),
+            tabs: Vec::new(),
+            active_tab: 0,
+        });
+        self.active_project = self.projects.len() - 1;
+        self.request_human_tab(self.active_project, cwd, None, true);
+    }
+
+    fn request_human_tab(
+        &mut self,
+        project_index: usize,
+        cwd: Option<PathBuf>,
+        summary: Option<String>,
+        focus: bool,
+    ) {
+        let Some(core) = &self.core else {
+            if let Some(tab) = self.spawn_local_tab(cwd) {
+                let project = &mut self.projects[project_index];
+                project.tabs.push(tab);
+                if focus {
+                    project.active_tab = project.tabs.len() - 1;
+                }
+            }
+            return;
+        };
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        let project_id = self.projects[project_index].project_id.clone();
+        self.pending_creates.insert(
+            request_id,
+            PendingCreate {
+                project_index,
+                cwd: cwd.clone(),
+                summary,
+                focus,
+            },
+        );
+        let sent = core.commands.send(CoreCommand::CreateHuman {
+            request_id,
+            project_id,
+            cwd: cwd
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            cols: 80,
+            rows: 24,
+        });
+        if sent.is_err() {
+            self.pending_creates.remove(&request_id);
+            if let Some(tab) = self.spawn_local_tab(cwd) {
+                let project = &mut self.projects[project_index];
+                project.tabs.push(tab);
+                if focus {
+                    project.active_tab = project.tabs.len() - 1;
+                }
+            }
+        }
+    }
+
+    fn add_tab(&mut self) {
+        let cwd = self.projects[self.active_project].cwd.clone();
+        let index = self.active_project;
+        self.request_human_tab(index, cwd, None, true);
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        let project = self.projects.get_mut(self.active_project)?;
+        project.tabs.get_mut(project.active_tab)
+    }
+
+    fn close_tab_at(&mut self, project_index: usize, index: usize) {
+        let Some(project) = self.projects.get_mut(project_index) else {
+            return;
+        };
+        if index >= project.tabs.len() {
+            return;
+        }
+        let tab = project.tabs.remove(index);
         if project.active_tab >= project.tabs.len() && !project.tabs.is_empty() {
             project.active_tab = project.tabs.len() - 1;
         }
+        match tab.kind {
+            TabKind::Human => {
+                // Remote human tab: closing ends the Core-owned
+                // shell. Local tab drop already killed it.
+                if let (Some(commands), Some(session_id)) = (&tab.commands, &tab.session_id) {
+                    let _ = commands.send(CoreCommand::Close {
+                        session_id: session_id.clone(),
+                    });
+                }
+            }
+            TabKind::Codex => {
+                // Closing a Codex tab only hides it here; the
+                // execution belongs to the Proxy and continues.
+                if !tab.tab_id.is_empty() {
+                    self.hidden_tab_ids.insert(tab.tab_id.clone());
+                }
+            }
+        }
+    }
+
+    fn close_active_tab(&mut self) {
+        let index = self.projects[self.active_project].active_tab;
+        let project_index = self.active_project;
+        self.close_tab_at(project_index, index);
+    }
+
+    fn project_index_for(&mut self, project_id: &str, cwd: Option<&PathBuf>) -> usize {
+        let key = if project_id.is_empty() {
+            cwd.and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "TermLink".into())
+        } else {
+            project_id.to_string()
+        };
+        if let Some(index) = self
+            .projects
+            .iter()
+            .position(|project| project.project_id == key)
+        {
+            return index;
+        }
+        self.projects.push(Project {
+            name: key.clone(),
+            project_id: key,
+            cwd: cwd.cloned(),
+            tabs: Vec::new(),
+            active_tab: 0,
+        });
+        self.projects.len() - 1
+    }
+
+    fn find_tab_mut(&mut self, session_id: &str) -> Option<&mut Tab> {
+        self.projects.iter_mut().flat_map(|project| project.tabs.iter_mut()).find(|tab| {
+            tab.session_id.as_deref() == Some(session_id)
+                || tab.session_ids.iter().any(|id| id == session_id)
+        })
+    }
+
+    fn request_snapshot(&self, session_id: &str) {
+        if let Some(core) = &self.core {
+            let _ = core.commands.send(CoreCommand::Snapshot {
+                session_id: session_id.to_string(),
+            });
+        }
+    }
+
+    fn apply_connected(&mut self, records: Vec<SessionRecord>, tabs: Vec<TabGroup>) {
+        self.core_connected = true;
+        self.core_status = "Core 稼働中".into();
+        let commands = match &self.core {
+            Some(core) => core.commands.clone(),
+            None => return,
+        };
+        let record_by_id: HashMap<String, SessionRecord> = records
+            .into_iter()
+            .map(|record| (record.session_id.clone(), record))
+            .collect();
+        let mut restored_human = false;
+        let mut snapshot_requests: Vec<String> = Vec::new();
+        for group in tabs.iter().filter(|group| group.visible) {
+            if self.hidden_tab_ids.contains(&group.tab_id) {
+                continue;
+            }
+            let latest = record_by_id.get(&group.latest_session_id);
+            let cwd = latest
+                .map(|record| record.cwd.clone())
+                .filter(|cwd| !cwd.is_empty())
+                .map(PathBuf::from);
+            let project_index = self.project_index_for(&group.project_id, cwd.as_ref());
+            let kind = match group.kind {
+                SessionKind::Human => TabKind::Human,
+                SessionKind::Codex => TabKind::Codex,
+            };
+            if kind == TabKind::Human
+                && latest.map(|record| record.state) == Some(SessionState::Running)
+            {
+                restored_human = true;
+            }
+            let existing = self.projects[project_index]
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.tab_id == group.tab_id);
+            match existing {
+                Some(tab) => {
+                    tab.session_ids = group.session_ids.clone();
+                    if tab.session_id.as_deref() != Some(group.latest_session_id.as_str()) {
+                        tab.session_id = Some(group.latest_session_id.clone());
+                        snapshot_requests.push(group.latest_session_id.clone());
+                    }
+                    if let Some(record) = latest {
+                        tab.state = record.state.as_str().into();
+                        tab.exit_code = record.exit_code;
+                        tab.command = record.command.clone();
+                    }
+                }
+                None => {
+                    let title = match kind {
+                        TabKind::Human => "pwsh".to_string(),
+                        TabKind::Codex => "Codex".to_string(),
+                    };
+                    let mut tab = Tab::remote(
+                        title,
+                        kind,
+                        group.tab_id.clone(),
+                        group.latest_session_id.clone(),
+                        group.project_id.clone(),
+                        cwd,
+                        commands.clone(),
+                    );
+                    tab.session_ids = group.session_ids.clone();
+                    if let Some(record) = latest {
+                        tab.state = record.state.as_str().into();
+                        tab.exit_code = record.exit_code;
+                        tab.command = record.command.clone();
+                    }
+                    // Automatic tabs never steal focus.
+                    self.projects[project_index].tabs.push(tab);
+                    snapshot_requests.push(group.latest_session_id.clone());
+                }
+            }
+        }
+        for session_id in snapshot_requests {
+            self.request_snapshot(&session_id);
+        }
+        // First run with no live human session: open one tab in
+        // the initial project. Reconnects with live sessions
+        // restore instead of creating duplicates.
+        let any_tab = self.projects.iter().any(|project| !project.tabs.is_empty());
+        if !restored_human && !any_tab && self.pending_creates.is_empty() {
+            let cwd = self.projects[self.active_project].cwd.clone();
+            let index = self.active_project;
+            self.request_human_tab(index, cwd, None, true);
+        }
+    }
+
+    fn apply_core_event(&mut self, event: CoreEvent) {
+        match event {
+            CoreEvent::Connected { records, tabs } => self.apply_connected(records, tabs),
+            CoreEvent::Disconnected => {
+                self.core_connected = false;
+                self.core_status = "Core 未接続（ローカル動作）".into();
+                // Degrade: if nothing is open yet, open a local tab
+                // so the GUI is usable without Core.
+                let any_tab = self.projects.iter().any(|project| !project.tabs.is_empty());
+                if !any_tab && self.pending_creates.is_empty() {
+                    let cwd = self.projects[self.active_project].cwd.clone();
+                    if let Some(tab) = self.spawn_local_tab(cwd) {
+                        self.projects[self.active_project].tabs.push(tab);
+                    }
+                }
+            }
+            CoreEvent::Chunk {
+                session_id,
+                seq,
+                data,
+            } => {
+                if let Some(tab) = self.find_tab_mut(&session_id) {
+                    if tab.session_id.as_deref() == Some(session_id.as_str()) {
+                        if let Backend::Remote(view) = &mut tab.backend {
+                            view.feed_chunk(seq, &data);
+                        }
+                    }
+                }
+            }
+            CoreEvent::Registered {
+                session_id,
+                kind,
+                project_id,
+                codex_thread_id,
+                command,
+            } => {
+                if kind != "codex" {
+                    return;
+                }
+                let tab_id = format!("codex:{project_id}:{codex_thread_id}");
+                if self.hidden_tab_ids.contains(&tab_id) {
+                    return;
+                }
+                let project_index = self.project_index_for(&project_id, None);
+                let commands = match &self.core {
+                    Some(core) => core.commands.clone(),
+                    None => return,
+                };
+                let snapshot_after;
+                let existing = self.projects[project_index]
+                    .tabs
+                    .iter_mut()
+                    .find(|tab| tab.tab_id == tab_id);
+                match existing {
+                    Some(tab) => {
+                        if !tab.session_ids.contains(&session_id) {
+                            tab.session_ids.push(session_id.clone());
+                        }
+                        tab.session_id = Some(session_id.clone());
+                        tab.state = "running".into();
+                        tab.exit_code = None;
+                        tab.command = command;
+                        let header = format!("\r\n--- Codex: {} ---\r\n", tab.command);
+                        if let Backend::Remote(view) = &mut tab.backend {
+                            view.feed_text(&header);
+                        }
+                        snapshot_after = true;
+                    }
+                    None => {
+                        let mut tab = Tab::remote(
+                            "Codex".into(),
+                            TabKind::Codex,
+                            tab_id,
+                            session_id.clone(),
+                            project_id,
+                            None,
+                            commands,
+                        );
+                        tab.command = command;
+                        self.projects[project_index].tabs.push(tab);
+                        snapshot_after = true;
+                    }
+                }
+                if snapshot_after {
+                    self.request_snapshot(&session_id);
+                }
+                // Refresh aggregation (folding, counts) without
+                // moving focus.
+                if let Some(core) = &self.core {
+                    let _ = core.commands.send(CoreCommand::RefreshList);
+                }
+            }
+            CoreEvent::State {
+                session_id,
+                state,
+                exit_code,
+            } => {
+                if let Some(tab) = self.find_tab_mut(&session_id) {
+                    if tab.session_id.as_deref() == Some(session_id.as_str()) {
+                        tab.state = state;
+                        tab.exit_code = exit_code;
+                    }
+                }
+            }
+            CoreEvent::Snapshot {
+                session_id,
+                snapshot_text,
+                gap,
+            } => {
+                if let Some(bundle) = SnapshotBundle::from_text(&snapshot_text) {
+                    if let Some(tab) = self.find_tab_mut(&session_id) {
+                        if tab.session_id.as_deref() == Some(session_id.as_str()) {
+                            let lines: Vec<String> = bundle
+                                .current
+                                .lines
+                                .iter()
+                                .map(|line| line.text.clone())
+                                .collect();
+                            if let Backend::Remote(view) = &mut tab.backend {
+                                view.restore(
+                                    &lines,
+                                    bundle.seq,
+                                    bundle.pending_tail.clone(),
+                                    bundle.current.cursor_line,
+                                    bundle.current.cursor_column,
+                                );
+                                if gap {
+                                    view.mark_gap();
+                                }
+                            }
+                            if let Some(summary) = tab.summary_pending.take() {
+                                if let Backend::Remote(view) = &mut tab.backend {
+                                    view.feed_text(&summary);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CoreEvent::Created {
+                request_id,
+                session_id,
+            } => {
+                if let Some(pending) = self.pending_creates.remove(&request_id) {
+                    let commands = match &self.core {
+                        Some(core) => core.commands.clone(),
+                        None => return,
+                    };
+                    let project_id = self.projects[pending.project_index].project_id.clone();
+                    let mut tab = Tab::remote(
+                        "pwsh".into(),
+                        TabKind::Human,
+                        format!("human:{session_id}"),
+                        session_id.clone(),
+                        project_id,
+                        pending.cwd,
+                        commands,
+                    );
+                    tab.summary_pending = pending.summary;
+                    let project = &mut self.projects[pending.project_index];
+                    project.tabs.push(tab);
+                    if pending.focus {
+                        project.active_tab = project.tabs.len() - 1;
+                    }
+                    self.request_snapshot(&session_id);
+                }
+            }
+            CoreEvent::CreateFailed { request_id, error } => {
+                self.spawn_error = Some(error);
+                if let Some(pending) = self.pending_creates.remove(&request_id) {
+                    if let Some(tab) = self.spawn_local_tab(pending.cwd) {
+                        let project = &mut self.projects[pending.project_index];
+                        project.tabs.push(tab);
+                        if pending.focus {
+                            project.active_tab = project.tabs.len() - 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_core_events(&mut self) {
+        let mut events = Vec::new();
+        if let Some(core) = &self.core {
+            while let Ok(event) = core.events.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            self.apply_core_event(event);
+        }
+    }
+
+    /// First-stage handover (X4): open a human tab in the same
+    /// project/cwd as the finished Codex tab, carrying the
+    /// command, exit code and output tail as history context.
+    fn handover_active_codex_tab(&mut self) {
+        let project_index = self.active_project;
+        let Some(tab) = self.projects[project_index]
+            .tabs
+            .get(self.projects[project_index].active_tab)
+        else {
+            return;
+        };
+        if tab.kind != TabKind::Codex {
+            return;
+        }
+        let cwd = tab.cwd.clone().or_else(|| {
+            self.projects[project_index].cwd.clone()
+        });
+        let mut summary = String::from("\r\n--- Codex 引き継ぎ ---\r\n");
+        if !tab.command.is_empty() {
+            summary.push_str(&format!("コマンド: {}\r\n", tab.command));
+        }
+        summary.push_str(&format!(
+            "状態: {}{}\r\n",
+            tab.state,
+            tab.exit_code
+                .map(|code| format!("（終了コード {code}）"))
+                .unwrap_or_default()
+        ));
+        let tail: Vec<String> = tab
+            .grid_lines()
+            .into_iter()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        let start = tail.len().saturating_sub(20);
+        for line in &tail[start..] {
+            summary.push_str(line);
+            summary.push_str("\r\n");
+        }
+        summary.push_str("--- ここから人間用セッション ---\r\n");
+        self.request_human_tab(project_index, cwd, Some(summary), true);
     }
 
     fn cycle_tab(&mut self, forward: bool) {
@@ -216,7 +981,7 @@ impl App {
 
     fn copy_selection(&mut self, ctx: &egui::Context) -> bool {
         let text = self
-            .active_session_mut()
+            .active_tab_mut()
             .and_then(|session| session.selection_text());
         match text {
             Some(text) if !text.is_empty() => {
@@ -231,12 +996,12 @@ impl App {
     /// bracketed-paste / multi-line confirmation rules.
     fn paste_text(&mut self, text: &str) {
         let bracketed = self
-            .active_session_mut()
+            .active_tab_mut()
             .map(|session| session.mode().contains(TermMode::BRACKETED_PASTE))
             .unwrap_or(false);
         match prepare_paste(text, bracketed) {
             PasteAction::Send(bytes) => {
-                if let Some(session) = self.active_session_mut() {
+                if let Some(session) = self.active_tab_mut() {
                     session.scroll_bottom();
                     session.write_str(&bytes);
                 }
@@ -263,7 +1028,7 @@ impl App {
         }
         let before = self.search_last_line;
         let hit = self
-            .active_session_mut()
+            .active_tab_mut()
             .and_then(|session| session.search(&needle, before));
         match hit {
             Some(line) => {
@@ -277,6 +1042,14 @@ impl App {
         }
     }
 
+    fn active_tab_is_codex(&self) -> bool {
+        self.projects
+            .get(self.active_project)
+            .and_then(|project| project.tabs.get(project.active_tab))
+            .map(|tab| tab.kind == TabKind::Codex)
+            .unwrap_or(false)
+    }
+
     fn handle_input(&mut self, ctx: &egui::Context) {
         if self.selftest.is_some() {
             return;
@@ -288,10 +1061,15 @@ impl App {
                     if self.search_open {
                         continue;
                     }
+                    if self.active_tab_is_codex() {
+                        self.notice =
+                            Some("Codexタブへの入力はN4（リース）で有効化します".into());
+                        continue;
+                    }
                     // During IME composition, commit events are the
                     // source of truth; plain text arrives here.
                     if self.ime_preedit.is_empty() {
-                        if let Some(session) = self.active_session_mut() {
+                        if let Some(session) = self.active_tab_mut() {
                             session.scroll_bottom();
                             session.clear_selection();
                             session.write_str(&text);
@@ -304,7 +1082,7 @@ impl App {
                 egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
                     self.ime_preedit.clear();
                     if !self.search_open {
-                        if let Some(session) = self.active_session_mut() {
+                        if let Some(session) = self.active_tab_mut() {
                             session.scroll_bottom();
                             session.clear_selection();
                             session.write_str(&text);
@@ -328,7 +1106,7 @@ impl App {
                     if self.search_open {
                         continue;
                     }
-                    if let Some(session) = self.active_session_mut() {
+                    if let Some(session) = self.active_tab_mut() {
                         let app_cursor = session.mode().contains(TermMode::APP_CURSOR);
                         if let Some(sequence) = encode_key(key, modifiers, app_cursor) {
                             session.scroll_bottom();
@@ -362,7 +1140,7 @@ impl App {
                     return true;
                 }
                 egui::Key::A => {
-                    if let Some(session) = self.active_session_mut() {
+                    if let Some(session) = self.active_tab_mut() {
                         session.select_all();
                     }
                     return true;
@@ -383,25 +1161,25 @@ impl App {
         if modifiers.shift && !modifiers.ctrl && !modifiers.alt {
             match key {
                 egui::Key::PageUp => {
-                    if let Some(session) = self.active_session_mut() {
+                    if let Some(session) = self.active_tab_mut() {
                         session.scroll_page(true);
                     }
                     return true;
                 }
                 egui::Key::PageDown => {
-                    if let Some(session) = self.active_session_mut() {
+                    if let Some(session) = self.active_tab_mut() {
                         session.scroll_page(false);
                     }
                     return true;
                 }
                 egui::Key::Home => {
-                    if let Some(session) = self.active_session_mut() {
+                    if let Some(session) = self.active_tab_mut() {
                         session.scroll_top();
                     }
                     return true;
                 }
                 egui::Key::End => {
-                    if let Some(session) = self.active_session_mut() {
+                    if let Some(session) = self.active_tab_mut() {
                         session.scroll_bottom();
                     }
                     return true;
@@ -450,12 +1228,12 @@ impl App {
             }
             MenuAction::Paste => self.paste_from_clipboard(),
             MenuAction::SelectAll => {
-                if let Some(session) = self.active_session_mut() {
+                if let Some(session) = self.active_tab_mut() {
                     session.select_all();
                 }
             }
             MenuAction::ClearSelection => {
-                if let Some(session) = self.active_session_mut() {
+                if let Some(session) = self.active_tab_mut() {
                     session.clear_selection();
                 }
             }
@@ -471,12 +1249,12 @@ impl App {
             MenuAction::NextProject => self.cycle_project(true),
             MenuAction::PrevProject => self.cycle_project(false),
             MenuAction::ScrollTop => {
-                if let Some(session) = self.active_session_mut() {
+                if let Some(session) = self.active_tab_mut() {
                     session.scroll_top();
                 }
             }
             MenuAction::ScrollBottom => {
-                if let Some(session) = self.active_session_mut() {
+                if let Some(session) = self.active_tab_mut() {
                     session.scroll_bottom();
                 }
             }
@@ -489,7 +1267,7 @@ impl App {
             .projects
             .get(self.active_project)
             .and_then(|project| project.tabs.get(project.active_tab))
-            .map(|tab| tab.session.has_selection())
+            .map(|tab| tab.has_selection())
             .unwrap_or(false);
         let right_click_paste = self.right_click_paste;
         let mut action: Option<MenuAction> = None;
@@ -670,7 +1448,7 @@ impl App {
             match decision {
                 Some(true) => {
                     self.pending_paste = None;
-                    if let Some(session) = self.active_session_mut() {
+                    if let Some(session) = self.active_tab_mut() {
                         session.scroll_bottom();
                         session.write_str(&confirmed_paste_bytes(&text));
                     }
@@ -698,57 +1476,57 @@ impl App {
             .get(self.active_project)
             .and_then(|project| project.tabs.get(project.active_tab))
         {
-            Some(tab) => (tab.session.size(), tab.session.display_offset()),
+            Some(tab) => (tab.size(), tab.display_offset()),
             None => return,
         };
         let pointer = response.interact_pointer_pos();
         if response.triple_clicked() {
             if let Some(pos) = pointer {
                 let (point, side) = widget::cell_at(pos, rect, cell_w, size, offset);
-                if let Some(session) = self.active_session_mut() {
+                if let Some(session) = self.active_tab_mut() {
                     session.start_selection(point, side, SelectionType::Lines);
                 }
             }
         } else if response.double_clicked() {
             if let Some(pos) = pointer {
                 let (point, side) = widget::cell_at(pos, rect, cell_w, size, offset);
-                if let Some(session) = self.active_session_mut() {
+                if let Some(session) = self.active_tab_mut() {
                     session.start_selection(point, side, SelectionType::Semantic);
                 }
             }
         } else if response.drag_started_by(egui::PointerButton::Primary) {
             if let Some(pos) = pointer {
                 let (point, side) = widget::cell_at(pos, rect, cell_w, size, offset);
-                if let Some(session) = self.active_session_mut() {
+                if let Some(session) = self.active_tab_mut() {
                     session.start_selection(point, side, SelectionType::Simple);
                 }
             }
         } else if response.dragged_by(egui::PointerButton::Primary) {
             if let Some(pos) = pointer {
                 let (point, side) = widget::cell_at(pos, rect, cell_w, size, offset);
-                if let Some(session) = self.active_session_mut() {
+                if let Some(session) = self.active_tab_mut() {
                     session.update_selection(point, side);
                 }
             }
         } else if response.drag_stopped_by(egui::PointerButton::Primary) {
-            if let Some(session) = self.active_session_mut() {
+            if let Some(session) = self.active_tab_mut() {
                 if !session.has_selection() {
                     session.clear_selection();
                 }
             }
         } else if response.clicked_by(egui::PointerButton::Primary) {
-            if let Some(session) = self.active_session_mut() {
+            if let Some(session) = self.active_tab_mut() {
                 session.clear_selection();
             }
         }
         if response.clicked_by(egui::PointerButton::Secondary) && self.right_click_paste {
             let has_selection = self
-                .active_session_mut()
+                .active_tab_mut()
                 .map(|session| session.has_selection())
                 .unwrap_or(false);
             if has_selection {
                 if self.copy_selection(ctx) {
-                    if let Some(session) = self.active_session_mut() {
+                    if let Some(session) = self.active_tab_mut() {
                         session.clear_selection();
                     }
                 }
@@ -763,7 +1541,7 @@ impl App {
                 let lines = (self.wheel_remainder / widget::CELL_HEIGHT).trunc();
                 if lines != 0.0 {
                     self.wheel_remainder -= lines * widget::CELL_HEIGHT;
-                    if let Some(session) = self.active_session_mut() {
+                    if let Some(session) = self.active_tab_mut() {
                         session.scroll_lines(lines as i32);
                     }
                 }
@@ -778,9 +1556,10 @@ impl eframe::App for App {
         if self.first_frame_ms.is_none() {
             self.first_frame_ms = Some(self.started.elapsed().as_secs_f64() * 1000.0);
         }
+        self.poll_core_events();
         for project in &mut self.projects {
             for tab in &mut project.tabs {
-                tab.session.pump();
+                tab.pump();
             }
         }
         self.handle_input(&ctx);
@@ -792,36 +1571,49 @@ impl eframe::App for App {
         self.menu_bar(ui);
         self.search_bar(ui);
 
-        // Project bar.
-        ui.horizontal(|ui| {
-            for index in 0..self.projects.len() {
-                let name = self.projects[index].name.clone();
-                if ui
-                    .selectable_label(self.active_project == index, name)
-                    .clicked()
-                {
-                    self.active_project = index;
-                }
-            }
-            if ui.button("+ Project").clicked() {
-                self.add_project();
-            }
-            if let Some(error) = &self.spawn_error {
-                ui.colored_label(egui::Color32::RED, format!("spawn error: {error}"));
-            }
-        });
-
-        // Tab bar for the active project.
+        // Project selector + shared human/Codex tab bar, after
+        // the completion mockup (attachment 24). The menu bar
+        // (M3) stays above it.
         let mut close_tab: Option<usize> = None;
+        let mut add_tab = false;
+        let mut handover = false;
         ui.horizontal(|ui| {
+            let current = self.projects[self.active_project].name.clone();
+            egui::ComboBox::from_id_salt("project_selector")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for index in 0..self.projects.len() {
+                        let name = self.projects[index].name.clone();
+                        if ui
+                            .selectable_label(self.active_project == index, name)
+                            .clicked()
+                        {
+                            self.active_project = index;
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("+ Project").clicked() {
+                        self.add_project();
+                    }
+                });
+            ui.separator();
             let project = &mut self.projects[self.active_project];
             for index in 0..project.tabs.len() {
-                let exited = !project.tabs[index].session.is_running();
+                let tab = &project.tabs[index];
+                let exited = !tab.running();
                 let title = if exited {
-                    format!("{} (終了)", project.tabs[index].title)
+                    format!("{} (終了)", tab.title)
                 } else {
-                    project.tabs[index].title.clone()
+                    tab.title.clone()
                 };
+                if tab.kind == TabKind::Codex {
+                    let color = if tab.running() {
+                        egui::Color32::from_rgb(0x3f, 0xd6, 0x8f)
+                    } else {
+                        egui::Color32::GRAY
+                    };
+                    ui.colored_label(color, "●");
+                }
                 if ui
                     .selectable_label(project.active_tab == index, title)
                     .clicked()
@@ -833,28 +1625,42 @@ impl eframe::App for App {
                 }
             }
             if ui.button("+").clicked() {
-                self.add_tab();
+                add_tab = true;
+            }
+            let active_is_codex = self.projects[self.active_project]
+                .tabs
+                .get(self.projects[self.active_project].active_tab)
+                .map(|tab| tab.kind == TabKind::Codex)
+                .unwrap_or(false);
+            if active_is_codex && ui.button("人間用タブで引き継ぐ").clicked() {
+                handover = true;
+            }
+            if let Some(error) = &self.spawn_error {
+                ui.colored_label(egui::Color32::RED, format!("spawn error: {error}"));
             }
         });
+        if add_tab {
+            self.add_tab();
+        }
+        if handover {
+            self.handover_active_codex_tab();
+        }
         if let Some(index) = close_tab {
-            let project = &mut self.projects[self.active_project];
-            if index < project.tabs.len() {
-                // Dropping the tab kills its shell process.
-                project.tabs.remove(index);
-                if project.active_tab >= project.tabs.len() && !project.tabs.is_empty() {
-                    project.active_tab = project.tabs.len() - 1;
-                }
-            }
+            let project_index = self.active_project;
+            self.close_tab_at(project_index, index);
         }
         ui.separator();
 
-        let avail = ui.available_size();
+        // Reserve the status bar at the bottom (mockup).
+        let status_height = 24.0;
+        let mut avail = ui.available_size();
+        avail.y = (avail.y - status_height).max(0.0);
         let cell_w = widget::cell_width(ui);
         let size = widget::cells_for_size(avail, cell_w);
         if self.selftest.is_none() {
             for project in &mut self.projects {
                 for tab in &mut project.tabs {
-                    tab.session.resize(size);
+                    tab.resize(size);
                 }
             }
         }
@@ -866,7 +1672,7 @@ impl eframe::App for App {
         self.terminal_mouse(&ctx, &response, rect, cell_w);
         let project = &self.projects[self.active_project];
         if let Some(tab) = project.tabs.get(project.active_tab) {
-            widget::draw_session(ui, rect, &tab.session, &self.ime_preedit, cell_w);
+            tab.draw(ui, rect, &self.ime_preedit, cell_w);
         } else {
             ui.painter_at(rect).text(
                 rect.min,
@@ -876,6 +1682,41 @@ impl eframe::App for App {
                 egui::Color32::WHITE,
             );
         }
+
+        // Status bar: Core state, tab counts, history/settings.
+        ui.separator();
+        ui.horizontal(|ui| {
+            let color = if self.core_connected {
+                egui::Color32::from_rgb(0x3f, 0xd6, 0x8f)
+            } else {
+                egui::Color32::GRAY
+            };
+            ui.colored_label(color, "●");
+            ui.label(self.core_status.clone());
+            let human = self
+                .projects
+                .iter()
+                .flat_map(|project| project.tabs.iter())
+                .filter(|tab| tab.kind == TabKind::Human)
+                .count();
+            let codex_running = self
+                .projects
+                .iter()
+                .flat_map(|project| project.tabs.iter())
+                .filter(|tab| tab.kind == TabKind::Codex && tab.running())
+                .count();
+            ui.label(format!("人間 {human} / Codex実行中 {codex_running}"));
+            if let Some(notice) = &self.notice {
+                ui.label(notice.clone());
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled(false, egui::Button::new("設定（M7）"));
+                if ui.button("履歴").clicked() {
+                    self.search_open = true;
+                    self.search_last_line = None;
+                }
+            });
+        });
         self.dialogs(&ctx);
     }
 }
@@ -905,6 +1746,7 @@ struct SelfTest {
     results: Vec<(String, String)>,
     alt_screen_observed: bool,
     flood_started: Option<Instant>,
+    key_sent: bool,
 }
 
 impl SelfTest {
@@ -916,6 +1758,7 @@ impl SelfTest {
             results: Vec::new(),
             alt_screen_observed: false,
             flood_started: None,
+            key_sent: false,
         }
     }
 
@@ -938,12 +1781,12 @@ impl App {
         self.projects[self.active_project]
             .tabs
             .first()
-            .map(|tab| tab.session.grid_text().contains(needle))
+            .map(|tab| tab.grid_text().contains(needle))
             .unwrap_or(false)
     }
 
     fn send(&mut self, text: &str) {
-        if let Some(session) = self.active_session_mut() {
+        if let Some(session) = self.active_tab_mut() {
             session.write_str(text);
         }
     }
@@ -963,7 +1806,7 @@ impl App {
                 let ready = self.projects[self.active_project]
                     .tabs
                     .first()
-                    .map(|tab| tab.session.bytes_received() > 0)
+                    .map(|tab| tab.bytes_received() > 0)
                     .unwrap_or(false);
                 if ready && self.selftest.as_ref().unwrap().timed_out(2) {
                     self.send("Write-Output ('日本語' + 'テストOK')\r");
@@ -1035,7 +1878,7 @@ impl App {
                         let mode_alt = self.projects[self.active_project]
                             .tabs
                             .first()
-                            .map(|tab| tab.session.mode().contains(TermMode::ALT_SCREEN))
+                            .map(|tab| tab.mode().contains(TermMode::ALT_SCREEN))
                             .unwrap_or(false);
                         self.selftest
                             .as_mut()
@@ -1062,8 +1905,13 @@ impl App {
                 }
             }
             Phase::TuiKeyInput => {
-                // Send the key once the ReadKey call is likely active.
-                if self.selftest.as_ref().unwrap().timed_out(1) && !self.grid_contains("KEYGOT-x") {
+                // Send the key once the ReadKey call is likely
+                // active. Exactly once: extra keys would echo at
+                // the next prompt and corrupt the next command.
+                if self.selftest.as_ref().unwrap().timed_out(1)
+                    && !self.selftest.as_ref().unwrap().key_sent
+                {
+                    self.selftest.as_mut().unwrap().key_sent = true;
                     self.send("x");
                 }
                 if self.grid_contains("KEYGOT-x") {
@@ -1071,7 +1919,7 @@ impl App {
                         .as_mut()
                         .unwrap()
                         .record("tui_key_input", true);
-                    if let Some(session) = self.active_session_mut() {
+                    if let Some(session) = self.active_tab_mut() {
                         session.resize(TerminalSize {
                             columns: 100,
                             rows: 30,
@@ -1097,14 +1945,25 @@ impl App {
                         .record("resize_100x30", true);
                     self.selftest.as_mut().unwrap().flood_started = Some(Instant::now());
                     self.send(
-                        "1..5000 | ForEach-Object { \"flood-line-$_\" }; Write-Output 'FLOOD-DONE'\r",
+                        "1..5000 | ForEach-Object { \"flood-line-$_\" }; Write-Output ('FLOOD-' + 'DONE')\r",
                     );
                     self.selftest.as_mut().unwrap().goto(Phase::Flood);
                 } else if self.selftest.as_ref().unwrap().timed_out(15) {
-                    self.selftest
-                        .as_mut()
-                        .unwrap()
-                        .record("resize_100x30", false);
+                    let tail = self
+                        .projects
+                        .get(self.active_project)
+                        .and_then(|project| project.tabs.first())
+                        .map(|tab| {
+                            tab.grid_lines()
+                                .into_iter()
+                                .filter(|line| !line.trim().is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                        })
+                        .unwrap_or_default();
+                    let st = self.selftest.as_mut().unwrap();
+                    st.record("resize_100x30", false);
+                    st.record("resize_grid_tail", tail.replace('"', "'"));
                     self.finish_selftest();
                 }
             }
@@ -1119,10 +1978,12 @@ impl App {
                     // M3: scrollback, selection and search over the
                     // flooded output, checked programmatically.
                     let mut scrollback_ok = false;
+                    let mut flood_history = 0usize;
                     let mut selection_ok = false;
                     let mut search_ok = false;
-                    if let Some(session) = self.active_session_mut() {
+                    if let Some(session) = self.active_tab_mut() {
                         let history = session.history_size();
+                        flood_history = history;
                         session.scroll_top();
                         scrollback_ok = history > 0
                             && session.display_offset() == history
@@ -1144,6 +2005,7 @@ impl App {
                         session.scroll_bottom();
                     }
                     let st = self.selftest.as_mut().unwrap();
+                    st.record("flood_history_size", flood_history);
                     st.record("scrollback_top_visible", scrollback_ok);
                     st.record("selection_all_contains", selection_ok);
                     st.record("search_hit", search_ok);
@@ -1162,7 +2024,7 @@ impl App {
                 let second_ok = self.projects[self.active_project]
                     .tabs
                     .get(1)
-                    .map(|tab| tab.session.grid_text().contains("SECOND-TAB-MARKER"))
+                    .map(|tab| tab.grid_text().contains("SECOND-TAB-MARKER"))
                     .unwrap_or(false);
                 if second_ok {
                     let isolated = !self.grid_contains("SECOND-TAB-MARKER");

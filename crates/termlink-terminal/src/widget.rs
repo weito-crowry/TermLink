@@ -10,7 +10,10 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use eframe::egui;
 
+use alacritty_terminal::term::Term;
+
 use crate::session::Session;
+use crate::view::ViewSession;
 use crate::TerminalSize;
 
 /// Font size used for terminal cells in M2 (settings arrive in M7).
@@ -102,18 +105,55 @@ pub fn draw_session(
     ime_preedit: &str,
     cell_w: f32,
 ) {
+    draw_term(
+        ui,
+        rect,
+        session.term(),
+        session.size(),
+        session.history_size(),
+        ime_preedit,
+        cell_w,
+    );
+}
+
+/// Draw a Core-owned session mirror (N3) the same way.
+pub fn draw_view(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    view: &ViewSession,
+    ime_preedit: &str,
+    cell_w: f32,
+) {
+    draw_term(
+        ui,
+        rect,
+        view.term(),
+        view.size(),
+        view.history_size(),
+        ime_preedit,
+        cell_w,
+    );
+}
+
+fn draw_term<T>(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    term: &Term<T>,
+    size: TerminalSize,
+    history_size: usize,
+    ime_preedit: &str,
+    cell_w: f32,
+) {
     let painter = ui.painter_at(rect);
     let background = named_color(NamedColor::Background);
     painter.rect_filled(rect, 0.0, background);
 
-    let size = session.size();
-    let grid = session.term().grid();
+    let grid = term.grid();
     let offset = grid.display_offset() as i32;
-    let selection = session
-        .term()
+    let selection = term
         .selection
         .as_ref()
-        .and_then(|selection| selection.to_range(session.term()));
+        .and_then(|selection| selection.to_range(term));
     let font = terminal_font();
     for row in 0..size.rows as usize {
         for col in 0..size.columns as usize {
@@ -182,7 +222,7 @@ pub fn draw_session(
             egui::StrokeKind::Inside,
         );
     }
-    draw_scrollbar(&painter, rect, session);
+    draw_scrollbar(&painter, rect, size, history_size, offset as usize);
 
     ui.ctx().output_mut(|output| {
         output.ime = Some(egui::output::IMEOutput {
@@ -220,12 +260,17 @@ pub fn draw_session(
 
 /// Thin scrollbar on the right edge, shown only when scrollback
 /// exists. Display only in M3; scrolling is wheel / keys / menu.
-fn draw_scrollbar(painter: &egui::Painter, rect: egui::Rect, session: &Session) {
-    let history = session.history_size();
+fn draw_scrollbar(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    size: TerminalSize,
+    history: usize,
+    display_offset: usize,
+) {
     if history == 0 {
         return;
     }
-    let rows = session.size().rows as f32;
+    let rows = size.rows as f32;
     let total = history as f32 + rows;
     let track = egui::Rect::from_min_max(
         egui::pos2(rect.max.x - 6.0, rect.min.y),
@@ -233,7 +278,7 @@ fn draw_scrollbar(painter: &egui::Painter, rect: egui::Rect, session: &Session) 
     );
     painter.rect_filled(track, 2.0, egui::Color32::from_rgb(0x2a, 0x2d, 0x3f));
     let thumb_h = (rect.height() * rows / total).max(16.0);
-    let offset = session.display_offset() as f32;
+    let offset = display_offset as f32;
     let travel = (rect.height() - thumb_h).max(0.0);
     let thumb_y = rect.min.y + travel * (1.0 - offset / history as f32);
     let thumb = egui::Rect::from_min_size(

@@ -13,6 +13,7 @@
 //! loudly instead of pretending to succeed.
 
 mod cli;
+mod core_gui;
 mod gui;
 
 use std::env;
