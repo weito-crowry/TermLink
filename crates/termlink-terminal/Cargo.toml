@@ -7,6 +7,11 @@ description = "TermLink terminal widget (engine, rendering and input)"
 
 [dependencies]
 termlink-core = { path = "../termlink-core" }
+# egui with the glow (OpenGL) renderer only: measured in T-01 at about
+# 67MB working set versus about 250MB for the wgpu renderer.
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit", "links", "system_fonts"] }
+alacritty_terminal = "0.26"
+portable-pty = "0.9"
 
 [lints]
 workspace = true

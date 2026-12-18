@@ -11,7 +11,10 @@
 //! changing definition forces re-trust. Unimplemented roles fail
 //! loudly instead of pretending to succeed.
 
+mod gui;
+
 use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +59,20 @@ fn main() -> ExitCode {
         Ok(Role::Version) => {
             println!("termlink {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
+        }
+        Ok(Role::Gui) => {
+            let selftest = args
+                .iter()
+                .position(|arg| arg == "--selftest")
+                .and_then(|index| args.get(index + 1))
+                .map(PathBuf::from);
+            match gui::run(gui::GuiOptions { selftest }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("termlink: {message}");
+                    ExitCode::from(1)
+                }
+            }
         }
         Ok(role) => {
             eprintln!("termlink: {role:?} role is not implemented yet");

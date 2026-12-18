@@ -6,6 +6,7 @@ license.workspace = true
 description = "TermLink single-executable entry point (GUI / proxy / hook multi-call)"
 
 [dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit", "links", "system_fonts"] }
 termlink-core = { path = "../termlink-core" }
 termlink-proxy = { path = "../termlink-proxy" }
 termlink-terminal = { path = "../termlink-terminal" }
