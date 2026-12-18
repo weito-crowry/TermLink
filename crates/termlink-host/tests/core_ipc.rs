@@ -32,6 +32,7 @@ fn core_ipc_end_to_end() {
         pipe_name: pipe_name.clone(),
         data_dir: Some(data_dir.clone()),
         idle_exit: Duration::from_secs(60),
+        lease_ttl: Duration::from_secs(120),
     };
     let core_thread = std::thread::spawn(move || run_core(&options));
 

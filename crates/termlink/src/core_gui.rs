@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
-use termlink_core::json::{base64_decode, base64_encode, JsonValue};
+use termlink_core::json::{base64_decode, base64_encode, decode_object, JsonValue};
 use termlink_host::protocol::{field_int, field_str, int_value, str_value};
 use termlink_host::{CoreClient, Role, SessionRecord, TabGroup};
 
@@ -42,9 +42,24 @@ pub enum CoreEvent {
         session_id: String,
         snapshot_text: String,
         gap: bool,
+        lease_owner: String,
+        interactive: bool,
+        held: Vec<HeldItem>,
     },
     Created {
         request_id: u64,
+        session_id: String,
+    },
+    /// Lease state and held Codex input for one session (N4).
+    Lease {
+        session_id: String,
+        lease_owner: String,
+        epoch: u64,
+        interactive: bool,
+        held: Vec<HeldItem>,
+        held_known: bool,
+    },
+    LeaseConfirmRequired {
         session_id: String,
     },
     CreateFailed {
@@ -78,6 +93,53 @@ pub enum CoreCommand {
         session_id: String,
     },
     RefreshList,
+    AcquireLease {
+        session_id: String,
+        confirmed: bool,
+    },
+    ReleaseLease {
+        session_id: String,
+    },
+    Interrupt {
+        session_id: String,
+    },
+    HeldDecide {
+        session_id: String,
+        held_id: u64,
+        send: bool,
+    },
+    RefreshHeld {
+        session_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct HeldItem {
+    pub id: u64,
+    pub epoch: u64,
+    pub eof: bool,
+    pub preview: String,
+}
+
+fn parse_held(jsonl: &str) -> Vec<HeldItem> {
+    jsonl
+        .lines()
+        .filter_map(|line| decode_object(line).ok())
+        .map(|object| {
+            let data = base64_decode(field_str(&object, "data_b64")).unwrap_or_default();
+            let preview: String = String::from_utf8_lossy(&data)
+                .chars()
+                .take(80)
+                .collect::<String>()
+                .replace(['\r', '\n'], " ");
+            HeldItem {
+                id: field_int(&object, "id").max(0) as u64,
+                epoch: field_int(&object, "epoch").max(0) as u64,
+                eof: matches!(object.get("eof"), Some(JsonValue::Bool(true))),
+                preview,
+            }
+        })
+        .collect()
 }
 
 pub struct CoreLink {
@@ -337,9 +399,90 @@ fn serve(control: &mut CoreClient, command: CoreCommand, send: &dyn Fn(CoreEvent
                 session_id,
                 snapshot_text: field_str(&response, "snapshot").to_string(),
                 gap: response.get("gap_requested").is_some(),
+                lease_owner: field_str(&response, "lease_owner").to_string(),
+                interactive: matches!(response.get("interactive"), Some(JsonValue::Bool(true))),
+                held: parse_held(field_str(&response, "held_jsonl")),
             }),
             Err(_) => true,
         },
+        CoreCommand::AcquireLease {
+            session_id,
+            confirmed,
+        } => match control.request(
+            "acquire_lease",
+            &[
+                ("session_id", str_value(session_id.clone())),
+                ("confirmed", JsonValue::Bool(confirmed)),
+            ],
+        ) {
+            Ok(response) => {
+                if matches!(
+                    response.get("requires_confirm"),
+                    Some(JsonValue::Bool(true))
+                ) {
+                    send(CoreEvent::LeaseConfirmRequired { session_id })
+                } else {
+                    // Refresh held list together with the lease.
+                    match control.request(
+                        "list_held",
+                        &[("session_id", str_value(session_id.clone()))],
+                    ) {
+                        Ok(held) => send(lease_event(&session_id, &held)),
+                        Err(_) => true,
+                    }
+                }
+            }
+            Err(_) => true,
+        },
+        CoreCommand::ReleaseLease { session_id } => {
+            let _ = control.request(
+                "release_lease",
+                &[("session_id", str_value(session_id.clone()))],
+            );
+            match control.request(
+                "list_held",
+                &[("session_id", str_value(session_id.clone()))],
+            ) {
+                Ok(held) => send(lease_event(&session_id, &held)),
+                Err(_) => true,
+            }
+        }
+        CoreCommand::Interrupt { session_id } => control
+            .request("interrupt", &[("session_id", str_value(session_id))])
+            .is_ok(),
+        CoreCommand::HeldDecide {
+            session_id,
+            held_id,
+            send: decision,
+        } => {
+            let _ = control.request(
+                "held_decide",
+                &[
+                    ("session_id", str_value(session_id.clone())),
+                    ("held_id", int_value(held_id as i64)),
+                    (
+                        "decision",
+                        str_value(if decision { "send" } else { "discard" }),
+                    ),
+                ],
+            );
+            match control.request(
+                "list_held",
+                &[("session_id", str_value(session_id.clone()))],
+            ) {
+                Ok(held) => send(lease_event(&session_id, &held)),
+                Err(_) => true,
+            }
+        }
+        CoreCommand::RefreshHeld { session_id } => {
+            match control.request(
+                "list_held",
+                &[("session_id", str_value(session_id.clone()))],
+            ) {
+                Ok(held) => send(lease_event(&session_id, &held)),
+                Err(_) => true,
+            }
+        }
         CoreCommand::RefreshList => match control.request("list_sessions", &[]) {
             Ok(response) => {
                 let (records, tabs) = parse_list(&response);
@@ -347,6 +490,17 @@ fn serve(control: &mut CoreClient, command: CoreCommand, send: &dyn Fn(CoreEvent
             }
             Err(_) => false,
         },
+    }
+}
+
+fn lease_event(session_id: &str, response: &termlink_core::json::JsonObject) -> CoreEvent {
+    CoreEvent::Lease {
+        session_id: session_id.to_string(),
+        lease_owner: field_str(response, "lease_owner").to_string(),
+        epoch: field_int(response, "epoch").max(0) as u64,
+        interactive: matches!(response.get("interactive"), Some(JsonValue::Bool(true))),
+        held: parse_held(field_str(response, "held_jsonl")),
+        held_known: true,
     }
 }
 
@@ -363,6 +517,16 @@ fn map_event(frame: &termlink_core::json::JsonObject) -> Option<CoreEvent> {
             project_id: field_str(frame, "project_id").to_string(),
             codex_thread_id: field_str(frame, "codex_thread_id").to_string(),
             command: field_str(frame, "command").to_string(),
+        }),
+        "lease" => Some(CoreEvent::Lease {
+            session_id: field_str(frame, "session_id").to_string(),
+            lease_owner: field_str(frame, "lease_owner").to_string(),
+            epoch: field_int(frame, "epoch").max(0) as u64,
+            interactive: false,
+            // Held contents are fetched via RefreshHeld; the
+            // event only signals that they changed.
+            held: Vec::new(),
+            held_known: false,
         }),
         "session_state" => Some(CoreEvent::State {
             session_id: field_str(frame, "session_id").to_string(),

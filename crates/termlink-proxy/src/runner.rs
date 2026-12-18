@@ -256,29 +256,46 @@ pub fn run_proxy(options: &ProxyOptions) -> ProxyOutcome {
     let child_stdin: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(child.stdin.take()));
     if !tty && options.relay_stdin {
         let child_stdin = Arc::clone(&child_stdin);
+        let core_link = core_link.clone();
         thread::spawn(move || {
+            // With Core connected, Codex stdin goes through Core
+            // so the lease rule can hold it under a human lease
+            // (N4); Core queues deliveries back as control
+            // messages. Without Core (or on Core failure) input
+            // is delivered directly: relay never stops.
+            let direct = |child_stdin: &Arc<Mutex<Option<ChildStdin>>>, data: &[u8]| -> bool {
+                let mut guard = child_stdin.lock().unwrap();
+                match guard.as_mut() {
+                    Some(target) => target.write_all(data).is_ok() && target.flush().is_ok(),
+                    None => false,
+                }
+            };
             let mut stdin = io::stdin().lock();
             let mut buf = [0u8; 8192];
             loop {
                 match stdin.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let mut guard = child_stdin.lock().unwrap();
-                        match guard.as_mut() {
-                            Some(target) => {
-                                if target.write_all(&buf[..n]).is_err() {
-                                    break;
-                                }
-                                let _ = target.flush();
-                            }
-                            None => break,
+                        let routed = core_link
+                            .as_ref()
+                            .map(|link| link.submit_codex_stdin(&buf[..n], false))
+                            .unwrap_or(false);
+                        if !routed && !direct(&child_stdin, &buf[..n]) {
+                            break;
                         }
                     }
                     Err(_) => break,
                 }
             }
-            // Codex stdin EOF closes the child's stdin.
-            *child_stdin.lock().unwrap() = None;
+            // Codex stdin EOF: held under a human lease until a
+            // human explicitly sends it; otherwise closes now.
+            let routed = core_link
+                .as_ref()
+                .map(|link| link.submit_codex_stdin(&[], true))
+                .unwrap_or(false);
+            if !routed {
+                *child_stdin.lock().unwrap() = None;
+            }
         });
     }
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -289,6 +306,9 @@ pub fn run_proxy(options: &ProxyOptions) -> ProxyOutcome {
         thread::spawn(move || {
             while let Ok(control) = control_receiver.recv() {
                 match control {
+                    Control::StdinEof => {
+                        *child_stdin.lock().unwrap() = None;
+                    }
                     Control::Stdin(data) | Control::TerminalReply(data) => {
                         let mut guard = child_stdin.lock().unwrap();
                         if let Some(target) = guard.as_mut() {

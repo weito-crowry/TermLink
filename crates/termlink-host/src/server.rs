@@ -33,6 +33,9 @@ use crate::vt::VtState;
 pub struct CoreOptions {
     pub pipe_name: String,
     pub data_dir: Option<PathBuf>,
+    /// Human input lease TTL (N4). Provisional value; renewed by
+    /// human input while the lease is held.
+    pub lease_ttl: Duration,
     /// Exit after this long with no running session and no GUI
     /// connection. Zero disables idle exit.
     pub idle_exit: Duration,
@@ -43,6 +46,7 @@ impl Default for CoreOptions {
         CoreOptions {
             pipe_name: pipe::DEFAULT_PIPE_NAME.to_string(),
             data_dir: None,
+            lease_ttl: Duration::from_secs(120),
             idle_exit: Duration::from_secs(30),
         }
     }
@@ -61,15 +65,115 @@ struct HumanSession {
     _job: Option<JobGuard>,
 }
 
+/// One Codex stdin delivery held while a human holds the lease
+/// (experiment X2). Held input is never auto-sent, not even on
+/// lease release or epoch match (review 1799): a human decides
+/// per item, because the prompt may have moved without any
+/// input delivery (timeout, async transition).
+#[derive(Debug, Clone)]
+struct HeldInput {
+    id: u64,
+    epoch: u64,
+    data: Vec<u8>,
+    eof: bool,
+    created_ms: i64,
+}
+
 struct LiveSession {
     kind: SessionKind,
     vt: VtState,
     human: Option<HumanSession>,
     /// Per-session token issued to the registering Proxy.
     token: Option<String>,
-    /// Control messages waiting for the Proxy to poll (stdin
-    /// injection and interrupt land here in N2/N4).
+    /// Control messages waiting for the Proxy to poll.
     control_queue: VecDeque<String>,
+    /// Input lease owner: "codex" or "human" (design 5.3, N4).
+    lease_owner: String,
+    lease_expires: Option<Instant>,
+    /// Input epoch: advances on every delivered input, so held
+    /// items carry the generation they were aimed at.
+    epoch: u64,
+    held: Vec<HeldInput>,
+    next_held_id: u64,
+    /// Bare shell/REPL command: injected lines become new
+    /// commands, so lease acquisition needs explicit confirmation.
+    interactive: bool,
+}
+
+impl LiveSession {
+    fn new(kind: SessionKind, vt: VtState, lease_owner: &str, interactive: bool) -> LiveSession {
+        LiveSession {
+            kind,
+            vt,
+            human: None,
+            token: None,
+            control_queue: VecDeque::new(),
+            lease_owner: lease_owner.to_string(),
+            lease_expires: None,
+            epoch: 0,
+            held: Vec::new(),
+            next_held_id: 1,
+            interactive,
+        }
+    }
+
+    fn lease_expired(&self) -> bool {
+        self.lease_owner == "human"
+            && self
+                .lease_expires
+                .map(|expiry| Instant::now() >= expiry)
+                .unwrap_or(false)
+    }
+}
+
+/// Heuristic for commands whose stdin lines execute as new
+/// commands (bare shell/REPL). Conservative on purpose: a false
+/// positive only adds a confirmation dialog. It cannot prove a
+/// command is not input-driven (review 1799), so the GUI lease
+/// acquisition itself is always an explicit human action.
+pub fn looks_interactive(command: &str) -> bool {
+    let mut tokens = command.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let base = first
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(first)
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    if !matches!(
+        base,
+        "pwsh"
+            | "powershell"
+            | "cmd"
+            | "python"
+            | "python3"
+            | "py"
+            | "node"
+            | "deno"
+            | "bun"
+            | "irb"
+            | "ruby"
+            | "psql"
+            | "sqlite3"
+            | "bash"
+            | "sh"
+            | "zsh"
+            | "fish"
+    ) {
+        return false;
+    }
+    // Any real argument (script, -Command, -c, file) means the
+    // process runs a fixed program; only bare/interactive flags
+    // count as a REPL.
+    tokens.all(|token| {
+        matches!(
+            token.to_ascii_lowercase().as_str(),
+            "-i" | "--interactive" | "-nologo" | "-noprofile" | "-repl" | "-q" | "--quiet"
+        )
+    })
 }
 
 type EventFrame = Vec<(String, JsonValue)>;
@@ -91,6 +195,8 @@ struct CoreState {
     next_id: u64,
     sandbox_detected: bool,
     sandbox_account: String,
+    data_dir: Option<PathBuf>,
+    lease_ttl: Duration,
 }
 
 impl CoreState {
@@ -199,6 +305,8 @@ pub fn run_core(options: &CoreOptions) -> io::Result<CoreOutcome> {
         next_id: 1,
         sandbox_detected: listener.sandbox_detected,
         sandbox_account: listener.sandbox_account.clone(),
+        data_dir: options.data_dir.clone(),
+        lease_ttl: options.lease_ttl,
     }));
 
     if !options.idle_exit.is_zero() {
@@ -447,6 +555,7 @@ fn dispatch(
             ])
         }
         "list_sessions" => {
+            expire_all_leases(state);
             let state = state.lock().unwrap();
             let jsonl = state
                 .ledger
@@ -472,6 +581,11 @@ fn dispatch(
         "poll_control" => poll_control(state, frame),
         "input" => input(state, frame),
         "interrupt" => interrupt(state, frame),
+        "acquire_lease" => acquire_lease(state, frame),
+        "release_lease" => release_lease(state, frame),
+        "list_held" => list_held(state, frame),
+        "held_decide" => held_decide(state, frame),
+        "codex_stdin" => codex_stdin(state, frame),
         "resize" => resize(state, frame),
         "close_session" => close_session(state, frame),
         "subscribe" => subscribe(state, frame, event_tx, connection_id),
@@ -532,12 +646,11 @@ fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<Event
         });
         state.sessions.insert(
             session_id.clone(),
-            Arc::new(Mutex::new(LiveSession {
-                kind: SessionKind::Human,
-                vt: VtState::new(size),
-                human: Some(HumanSession { session, _job: job }),
-                token: None,
-                control_queue: VecDeque::new(),
+            Arc::new(Mutex::new({
+                let mut live =
+                    LiveSession::new(SessionKind::Human, VtState::new(size), "human", false);
+                live.human = Some(HumanSession { session, _job: job });
+                live
             })),
         );
         session_id
@@ -639,12 +752,16 @@ fn register_codex_session(state: &SharedState, frame: &JsonObject) -> Result<Eve
     }
     state.sessions.insert(
         session_id.clone(),
-        Arc::new(Mutex::new(LiveSession {
-            kind: SessionKind::Codex,
-            vt: VtState::new(size),
-            human: None,
-            token: Some(token.clone()),
-            control_queue: VecDeque::new(),
+        Arc::new(Mutex::new({
+            let command = field_str(frame, "command");
+            let mut live = LiveSession::new(
+                SessionKind::Codex,
+                VtState::new(size),
+                "codex",
+                looks_interactive(command),
+            );
+            live.token = Some(token.clone());
+            live
         })),
     );
     Ok(vec![
@@ -738,21 +855,292 @@ fn poll_control(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, S
     )])
 }
 
+fn lease_event(session_id: &str, owner: &str, epoch: u64, held_count: usize) -> EventFrame {
+    vec![
+        ("type".into(), str_value("event")),
+        ("event".into(), str_value("lease")),
+        ("session_id".into(), str_value(session_id.to_string())),
+        ("lease_owner".into(), str_value(owner.to_string())),
+        ("epoch".into(), int_value(epoch as i64)),
+        ("held_count".into(), int_value(held_count as i64)),
+    ]
+}
+
+fn held_jsonl(live: &LiveSession) -> String {
+    live.held
+        .iter()
+        .map(|held| {
+            encode_object(&[
+                ("id", int_value(held.id as i64)),
+                ("epoch", int_value(held.epoch as i64)),
+                ("eof", JsonValue::Bool(held.eof)),
+                ("created_ms", int_value(held.created_ms)),
+                ("data_b64", str_value(base64_encode(&held.data))),
+            ])
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Record a human operation (lease, held decision, interrupt)
+/// in the operation log and broadcast it. The log is append-only
+/// JSONL under the data directory; failure never blocks the
+/// operation itself.
+fn record_operation(state: &mut CoreState, session_id: &str, action: &str, detail: &str) {
+    let line = encode_object(&[
+        ("ts_ms", int_value(now_ms())),
+        ("session_id", str_value(session_id.to_string())),
+        ("action", str_value(action.to_string())),
+        ("detail", str_value(detail.to_string())),
+    ]);
+    if let Some(dir) = &state.data_dir {
+        let path = dir.join("core").join("operations.jsonl");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+    state.broadcast(
+        session_id,
+        vec![
+            ("type".into(), str_value("event")),
+            ("event".into(), str_value("operation")),
+            ("session_id".into(), str_value(session_id.to_string())),
+            ("action".into(), str_value(action.to_string())),
+            ("detail".into(), str_value(detail.to_string())),
+        ],
+    );
+}
+
+fn sync_lease_owner(state: &mut CoreState, session_id: &str, owner: &str) {
+    if let Some(record) = state.ledger.get_mut(session_id) {
+        record.lease_owner = owner.to_string();
+    }
+    state.ledger.save();
+}
+
+/// Expire one human lease if its TTL passed. Held input stays
+/// held (never auto-sent); ownership returns to Codex.
+fn expire_lease(state: &SharedState, session_id: &str) {
+    let live = {
+        let state = state.lock().unwrap();
+        state.sessions.get(session_id).cloned()
+    };
+    let Some(live) = live else { return };
+    let mut state = state.lock().unwrap();
+    let mut live = live.lock().unwrap();
+    if live.lease_expired() {
+        live.lease_owner = "codex".into();
+        live.lease_expires = None;
+        let (epoch, held_count) = (live.epoch, live.held.len());
+        drop(live);
+        sync_lease_owner(&mut state, session_id, "codex");
+        record_operation(&mut state, session_id, "lease_expired", "");
+        state.broadcast(
+            session_id,
+            lease_event(session_id, "codex", epoch, held_count),
+        );
+    }
+}
+
+fn expire_all_leases(state: &SharedState) {
+    let ids: Vec<String> = {
+        let state = state.lock().unwrap();
+        state.sessions.keys().cloned().collect()
+    };
+    for id in ids {
+        expire_lease(state, &id);
+    }
+}
+
+fn acquire_lease(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let session_id = field_str(frame, "session_id").to_string();
+    expire_lease(state, &session_id);
+    let live = live_session(state, &session_id)?;
+    let confirmed = matches!(frame.get("confirmed"), Some(JsonValue::Bool(true)));
+    let mut state = state.lock().unwrap();
+    state.touch();
+    let ttl = state.lease_ttl;
+    let mut live = live.lock().unwrap();
+    if live.kind != SessionKind::Codex {
+        return Err("lease applies to codex sessions".into());
+    }
+    if live.interactive && !confirmed {
+        return Ok(vec![
+            ("acquired".into(), JsonValue::Bool(false)),
+            ("requires_confirm".into(), JsonValue::Bool(true)),
+            ("lease_owner".into(), str_value(live.lease_owner.clone())),
+        ]);
+    }
+    live.lease_owner = "human".into();
+    live.lease_expires = Some(Instant::now() + ttl);
+    let (epoch, held_count) = (live.epoch, live.held.len());
+    drop(live);
+    sync_lease_owner(&mut state, &session_id, "human");
+    record_operation(&mut state, &session_id, "lease_acquired", "");
+    state.broadcast(
+        &session_id,
+        lease_event(&session_id, "human", epoch, held_count),
+    );
+    Ok(vec![
+        ("acquired".into(), JsonValue::Bool(true)),
+        ("requires_confirm".into(), JsonValue::Bool(false)),
+        ("lease_owner".into(), str_value("human")),
+        ("epoch".into(), int_value(epoch as i64)),
+        ("held_count".into(), int_value(held_count as i64)),
+    ])
+}
+
+fn release_lease(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let session_id = field_str(frame, "session_id").to_string();
+    let live = live_session(state, &session_id)?;
+    let mut state = state.lock().unwrap();
+    state.touch();
+    let mut live = live.lock().unwrap();
+    live.lease_owner = "codex".into();
+    live.lease_expires = None;
+    // Held input is NOT auto-sent on release (review 1799).
+    let (epoch, held_count) = (live.epoch, live.held.len());
+    drop(live);
+    sync_lease_owner(&mut state, &session_id, "codex");
+    record_operation(&mut state, &session_id, "lease_released", "");
+    state.broadcast(
+        &session_id,
+        lease_event(&session_id, "codex", epoch, held_count),
+    );
+    Ok(vec![
+        ("lease_owner".into(), str_value("codex")),
+        ("held_count".into(), int_value(held_count as i64)),
+    ])
+}
+
+fn list_held(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let session_id = field_str(frame, "session_id").to_string();
+    expire_lease(state, &session_id);
+    let live = live_session(state, &session_id)?;
+    let live = live.lock().unwrap();
+    Ok(vec![
+        ("lease_owner".into(), str_value(live.lease_owner.clone())),
+        ("epoch".into(), int_value(live.epoch as i64)),
+        ("interactive".into(), JsonValue::Bool(live.interactive)),
+        ("held_jsonl".into(), str_value(held_jsonl(&live))),
+    ])
+}
+
+fn held_decide(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let session_id = field_str(frame, "session_id").to_string();
+    let held_id = field_int(frame, "held_id") as u64;
+    let send = field_str(frame, "decision") == "send";
+    let live = live_session(state, &session_id)?;
+    let mut state = state.lock().unwrap();
+    state.touch();
+    let mut live = live.lock().unwrap();
+    let Some(index) = live.held.iter().position(|held| held.id == held_id) else {
+        return Err(format!("unknown held input {held_id}"));
+    };
+    let held = live.held.remove(index);
+    if send {
+        if held.eof {
+            live.control_queue
+                .push_back(encode_object(&[("kind", str_value("stdin_eof"))]));
+        } else {
+            live.control_queue.push_back(encode_object(&[
+                ("kind", str_value("stdin")),
+                ("data_b64", str_value(base64_encode(&held.data))),
+            ]));
+        }
+        live.epoch += 1;
+    }
+    let (epoch, held_count, owner) = (live.epoch, live.held.len(), live.lease_owner.clone());
+    drop(live);
+    record_operation(
+        &mut state,
+        &session_id,
+        if send { "held_sent" } else { "held_discarded" },
+        &format!("held_id={held_id} epoch={}", held.epoch),
+    );
+    state.broadcast(
+        &session_id,
+        lease_event(&session_id, &owner, epoch, held_count),
+    );
+    Ok(vec![
+        ("held_count".into(), int_value(held_count as i64)),
+        ("epoch".into(), int_value(epoch as i64)),
+    ])
+}
+
+/// Codex stdin delivery from the Proxy. Under a human lease the
+/// bytes (or EOF) are held for explicit human decision; under
+/// Codex ownership they are queued for delivery. Either way the
+/// Proxy's write already succeeded from Codex's viewpoint, so
+/// discarding later must be an explicit recorded decision, never
+/// silent (experiment X2).
+fn codex_stdin(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let session_id = field_str(frame, "session_id").to_string();
+    let eof = matches!(frame.get("eof"), Some(JsonValue::Bool(true)));
+    let data = base64_decode(field_str(frame, "data_b64"))
+        .ok_or_else(|| "data_b64 is not valid base64".to_string())?;
+    expire_lease(state, &session_id);
+    let live = live_session(state, &session_id)?;
+    let mut state = state.lock().unwrap();
+    state.touch();
+    let mut live = live.lock().unwrap();
+    check_token(&live, frame)?;
+    if live.lease_owner == "human" {
+        let id = live.next_held_id;
+        live.next_held_id += 1;
+        let epoch = live.epoch;
+        live.held.push(HeldInput {
+            id,
+            epoch,
+            data,
+            eof,
+            created_ms: now_ms(),
+        });
+        let held_count = live.held.len();
+        drop(live);
+        record_operation(
+            &mut state,
+            &session_id,
+            "codex_stdin_held",
+            &format!("held_id={id} epoch={epoch} eof={eof}"),
+        );
+        state.broadcast(
+            &session_id,
+            lease_event(&session_id, "human", epoch, held_count),
+        );
+        return Ok(vec![
+            ("held".into(), JsonValue::Bool(true)),
+            ("held_id".into(), int_value(id as i64)),
+        ]);
+    }
+    if eof {
+        live.control_queue
+            .push_back(encode_object(&[("kind", str_value("stdin_eof"))]));
+    } else {
+        live.control_queue.push_back(encode_object(&[
+            ("kind", str_value("stdin")),
+            ("data_b64", str_value(base64_encode(&data))),
+        ]));
+    }
+    live.epoch += 1;
+    Ok(vec![("held".into(), JsonValue::Bool(false))])
+}
+
 fn input(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
     let session_id = field_str(frame, "session_id").to_string();
     let data = base64_decode(field_str(frame, "data_b64"))
         .ok_or_else(|| "data_b64 is not valid base64".to_string())?;
     let live = live_session(state, &session_id)?;
-    let lease_owner = {
-        let state = state.lock().unwrap();
-        state
-            .ledger
-            .records
-            .iter()
-            .find(|record| record.session_id == session_id)
-            .map(|record| record.lease_owner.clone())
-            .unwrap_or_default()
-    };
+    expire_lease(state, &session_id);
+    let ttl = state.lock().unwrap().lease_ttl;
     let mut live = live.lock().unwrap();
     match live.kind {
         SessionKind::Human => {
@@ -764,16 +1152,16 @@ fn input(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> 
             Ok(Vec::new())
         }
         SessionKind::Codex => {
-            // Lease acquisition itself is N4. Until then GUI input
-            // to a Codex session is denied unless the lease is
-            // already human-owned, so input never mixes silently.
-            if lease_owner != "human" {
+            if live.lease_owner != "human" {
                 return Err("input lease is not held by human".into());
             }
             live.control_queue.push_back(encode_object(&[
                 ("kind", str_value("stdin")),
                 ("data_b64", str_value(base64_encode(&data))),
             ]));
+            live.epoch += 1;
+            // Human activity renews the lease.
+            live.lease_expires = Some(Instant::now() + ttl);
             Ok(Vec::new())
         }
     }
@@ -786,6 +1174,11 @@ fn interrupt(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, Stri
     // Proxy records the cause. Confirmation UX is N4/M6.
     let session_id = field_str(frame, "session_id").to_string();
     let live = live_session(state, &session_id)?;
+    {
+        let mut state = state.lock().unwrap();
+        state.touch();
+        record_operation(&mut state, &session_id, "interrupt", "cause=gui");
+    }
     let mut live = live.lock().unwrap();
     match live.kind {
         SessionKind::Human => {
@@ -881,6 +1274,10 @@ fn subscribe(
         ("session_id".into(), str_value(session_id.clone())),
         ("seq".into(), int_value(bundle.seq as i64)),
         ("snapshot".into(), str_value(bundle.to_text())),
+        ("lease_owner".into(), str_value(live.lease_owner.clone())),
+        ("epoch".into(), int_value(live.epoch as i64)),
+        ("interactive".into(), JsonValue::Bool(live.interactive)),
+        ("held_jsonl".into(), str_value(held_jsonl(&live))),
     ];
     if after_seq >= 0 {
         match live.vt.diff_since(after_seq as u64) {

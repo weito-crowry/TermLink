@@ -54,7 +54,12 @@ impl Role {
 pub fn proxy_method_allowed(method: &str) -> bool {
     matches!(
         method,
-        "register_codex_session" | "append_chunk" | "finish_session" | "poll_control" | "ping"
+        "register_codex_session"
+            | "append_chunk"
+            | "finish_session"
+            | "poll_control"
+            | "codex_stdin"
+            | "ping"
     )
 }
 
@@ -153,6 +158,11 @@ mod tests {
             "shutdown",
             "list_sessions",
             "subscribe",
+            "acquire_lease",
+            "release_lease",
+            "list_held",
+            "held_decide",
+            "interrupt",
         ] {
             assert!(!proxy_method_allowed(method), "{method}");
         }

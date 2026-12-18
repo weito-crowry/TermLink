@@ -5,8 +5,9 @@
 //! GUI restarts; Codex executions appear as automatic tabs in
 //! the same tab space without stealing focus. When Core is
 //! unreachable the GUI degrades to local ConPTY sessions.
-//! Lease acquisition and GUI stdin/interrupt for Codex tabs
-//! are N4; typing into a Codex tab is refused until then.
+//! Codex tab input follows the N4 lease: typing is refused
+//! unless a human explicitly holds the lease, held Codex input
+//! is decided item by item, and interrupt needs confirmation.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -14,15 +15,15 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use eframe::egui;
+use termlink_host::{SessionKind, SessionRecord, SessionState, SnapshotBundle, TabGroup};
 use termlink_terminal::paste::{confirmed_paste_bytes, prepare_paste, PasteAction};
 use termlink_terminal::session::SessionConfig;
 use termlink_terminal::widget;
-use termlink_host::{SessionKind, SessionRecord, SessionState, SnapshotBundle, TabGroup};
 use termlink_terminal::{
     encode_key, Point, SelectionType, Session, Side, TermMode, TerminalSize, ViewSession,
 };
 
-use crate::core_gui::{CoreCommand, CoreEvent, CoreLink};
+use crate::core_gui::{CoreCommand, CoreEvent, CoreLink, HeldItem};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabKind {
@@ -56,6 +57,10 @@ struct Tab {
     commands: Option<Sender<CoreCommand>>,
     last_size: TerminalSize,
     summary_pending: Option<String>,
+    /// N4 input lease owner for Codex tabs ("codex"/"human").
+    lease_owner: String,
+    interactive: bool,
+    held: Vec<HeldItem>,
 }
 
 impl Tab {
@@ -75,6 +80,9 @@ impl Tab {
             commands: None,
             last_size: TerminalSize::default(),
             summary_pending: None,
+            lease_owner: "human".into(),
+            interactive: false,
+            held: Vec::new(),
         }
     }
 
@@ -102,6 +110,9 @@ impl Tab {
             commands: Some(commands),
             last_size: TerminalSize::default(),
             summary_pending: None,
+            lease_owner: "human".into(),
+            interactive: false,
+            held: Vec::new(),
         }
     }
 
@@ -127,12 +138,10 @@ impl Tab {
         match &mut self.backend {
             Backend::Local(session) => session.write_bytes(bytes),
             Backend::Remote(_) => {
-                // Codex input needs the N4 lease; never mix input
-                // silently into a Codex execution.
-                if self.kind == TabKind::Human {
-                    if let (Some(commands), Some(session_id)) =
-                        (&self.commands, &self.session_id)
-                    {
+                // Codex input only under an explicit human lease;
+                // never mix input silently into a Codex execution.
+                if self.kind == TabKind::Human || self.lease_owner == "human" {
+                    if let (Some(commands), Some(session_id)) = (&self.commands, &self.session_id) {
                         let _ = commands.send(CoreCommand::Input {
                             session_id: session_id.clone(),
                             data: bytes.to_vec(),
@@ -149,9 +158,7 @@ impl Tab {
             Backend::Remote(view) => {
                 view.resize(size);
                 if size != self.last_size {
-                    if let (Some(commands), Some(session_id)) =
-                        (&self.commands, &self.session_id)
-                    {
+                    if let (Some(commands), Some(session_id)) = (&self.commands, &self.session_id) {
                         let _ = commands.send(CoreCommand::Resize {
                             session_id: session_id.clone(),
                             cols: size.columns,
@@ -220,23 +227,14 @@ impl Tab {
         }
     }
 
-    fn start_selection(
-        &mut self,
-        point: Point,
-        side: Side,
-        ty: SelectionType,
-    ) {
+    fn start_selection(&mut self, point: Point, side: Side, ty: SelectionType) {
         match &mut self.backend {
             Backend::Local(session) => session.start_selection(point, side, ty),
             Backend::Remote(view) => view.start_selection(point, side, ty),
         }
     }
 
-    fn update_selection(
-        &mut self,
-        point: Point,
-        side: Side,
-    ) {
+    fn update_selection(&mut self, point: Point, side: Side) {
         match &mut self.backend {
             Backend::Local(session) => session.update_selection(point, side),
             Backend::Remote(view) => view.update_selection(point, side),
@@ -301,9 +299,7 @@ impl Tab {
 
     fn draw(&self, ui: &egui::Ui, rect: egui::Rect, ime_preedit: &str, cell_w: f32) {
         match &self.backend {
-            Backend::Local(session) => {
-                widget::draw_session(ui, rect, session, ime_preedit, cell_w)
-            }
+            Backend::Local(session) => widget::draw_session(ui, rect, session, ime_preedit, cell_w),
             Backend::Remote(view) => widget::draw_view(ui, rect, view, ime_preedit, cell_w),
         }
     }
@@ -376,6 +372,11 @@ struct App {
     pending_creates: HashMap<u64, PendingCreate>,
     hidden_tab_ids: HashSet<String>,
     notice: Option<String>,
+    /// Interrupt confirmation pending (session_id). Confirmation
+    /// requirement is provisional (design 5.3, undecided).
+    pending_interrupt: Option<String>,
+    /// Interactive shell/REPL lease confirmation pending.
+    pending_lease_confirm: Option<String>,
 }
 
 struct PendingCreate {
@@ -413,6 +414,8 @@ impl App {
             pending_creates: HashMap::new(),
             hidden_tab_ids: HashSet::new(),
             notice: None,
+            pending_interrupt: None,
+            pending_lease_confirm: None,
         };
         if app.selftest.is_some() {
             app.core_status = "Core 未接続（selftest）".into();
@@ -615,10 +618,13 @@ impl App {
     }
 
     fn find_tab_mut(&mut self, session_id: &str) -> Option<&mut Tab> {
-        self.projects.iter_mut().flat_map(|project| project.tabs.iter_mut()).find(|tab| {
-            tab.session_id.as_deref() == Some(session_id)
-                || tab.session_ids.iter().any(|id| id == session_id)
-        })
+        self.projects
+            .iter_mut()
+            .flat_map(|project| project.tabs.iter_mut())
+            .find(|tab| {
+                tab.session_id.as_deref() == Some(session_id)
+                    || tab.session_ids.iter().any(|id| id == session_id)
+            })
     }
 
     fn request_snapshot(&self, session_id: &str) {
@@ -676,6 +682,7 @@ impl App {
                         tab.state = record.state.as_str().into();
                         tab.exit_code = record.exit_code;
                         tab.command = record.command.clone();
+                        tab.lease_owner = record.lease_owner.clone();
                     }
                 }
                 None => {
@@ -697,6 +704,7 @@ impl App {
                         tab.state = record.state.as_str().into();
                         tab.exit_code = record.exit_code;
                         tab.command = record.command.clone();
+                        tab.lease_owner = record.lease_owner.clone();
                     }
                     // Automatic tabs never steal focus.
                     self.projects[project_index].tabs.push(tab);
@@ -826,7 +834,17 @@ impl App {
                 session_id,
                 snapshot_text,
                 gap,
+                lease_owner,
+                interactive,
+                held,
             } => {
+                if let Some(tab) = self.find_tab_mut(&session_id) {
+                    if !lease_owner.is_empty() {
+                        tab.lease_owner = lease_owner;
+                    }
+                    tab.interactive = interactive;
+                    tab.held = held;
+                }
                 if let Some(bundle) = SnapshotBundle::from_text(&snapshot_text) {
                     if let Some(tab) = self.find_tab_mut(&session_id) {
                         if tab.session_id.as_deref() == Some(session_id.as_str()) {
@@ -856,6 +874,35 @@ impl App {
                         }
                     }
                 }
+            }
+            CoreEvent::Lease {
+                session_id,
+                lease_owner,
+                epoch: _,
+                interactive,
+                held,
+                held_known,
+            } => {
+                let mut refresh = false;
+                if let Some(tab) = self.find_tab_mut(&session_id) {
+                    tab.lease_owner = lease_owner;
+                    if interactive {
+                        tab.interactive = true;
+                    }
+                    if held_known {
+                        tab.held = held;
+                    } else {
+                        refresh = true;
+                    }
+                }
+                if refresh {
+                    if let Some(core) = &self.core {
+                        let _ = core.commands.send(CoreCommand::RefreshHeld { session_id });
+                    }
+                }
+            }
+            CoreEvent::LeaseConfirmRequired { session_id } => {
+                self.pending_lease_confirm = Some(session_id);
             }
             CoreEvent::Created {
                 request_id,
@@ -926,9 +973,10 @@ impl App {
         if tab.kind != TabKind::Codex {
             return;
         }
-        let cwd = tab.cwd.clone().or_else(|| {
-            self.projects[project_index].cwd.clone()
-        });
+        let cwd = tab
+            .cwd
+            .clone()
+            .or_else(|| self.projects[project_index].cwd.clone());
         let mut summary = String::from("\r\n--- Codex 引き継ぎ ---\r\n");
         if !tab.command.is_empty() {
             summary.push_str(&format!("コマンド: {}\r\n", tab.command));
@@ -1042,6 +1090,14 @@ impl App {
         }
     }
 
+    fn active_tab_human_lease(&self) -> bool {
+        self.projects
+            .get(self.active_project)
+            .and_then(|project| project.tabs.get(project.active_tab))
+            .map(|tab| tab.lease_owner == "human")
+            .unwrap_or(false)
+    }
+
     fn active_tab_is_codex(&self) -> bool {
         self.projects
             .get(self.active_project)
@@ -1061,9 +1117,8 @@ impl App {
                     if self.search_open {
                         continue;
                     }
-                    if self.active_tab_is_codex() {
-                        self.notice =
-                            Some("Codexタブへの入力はN4（リース）で有効化します".into());
+                    if self.active_tab_is_codex() && !self.active_tab_human_lease() {
+                        self.notice = Some("Codexタブへの入力は操作権の取得が必要です".into());
                         continue;
                     }
                     // During IME composition, commit events are the
@@ -1409,7 +1464,149 @@ impl App {
         }
     }
 
+    /// N4 lease controls for the active Codex tab: explicit
+    /// acquire/release, interrupt (confirmation provisional),
+    /// and held Codex input decided one item at a time. Held
+    /// input is never auto-sent (review 1799).
+    fn codex_control_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(tab) = self
+            .projects
+            .get(self.active_project)
+            .and_then(|project| project.tabs.get(project.active_tab))
+        else {
+            return;
+        };
+        if tab.kind != TabKind::Codex {
+            return;
+        }
+        let session_id = tab.session_id.clone().unwrap_or_default();
+        let running = tab.running();
+        let lease_owner = tab.lease_owner.clone();
+        let held = tab.held.clone();
+        let mut action: Option<CoreCommand> = None;
+        let mut interrupt = false;
+        ui.horizontal(|ui| {
+            ui.label(if lease_owner == "human" {
+                "操作権: 人間（入力可能）"
+            } else {
+                "操作権: Codex"
+            });
+            if running && lease_owner != "human" && ui.button("操作権を取得").clicked() {
+                action = Some(CoreCommand::AcquireLease {
+                    session_id: session_id.clone(),
+                    confirmed: false,
+                });
+            }
+            if lease_owner == "human" && ui.button("操作権を返却").clicked() {
+                action = Some(CoreCommand::ReleaseLease {
+                    session_id: session_id.clone(),
+                });
+            }
+            if running && ui.button("中断").clicked() {
+                interrupt = true;
+            }
+            if !held.is_empty() {
+                ui.label(format!("保留中のCodex入力 {}件", held.len()));
+            }
+        });
+        for item in &held {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "#{} 世代{} {}",
+                    item.id,
+                    item.epoch,
+                    if item.eof {
+                        "EOF".to_string()
+                    } else {
+                        item.preview.clone()
+                    }
+                ));
+                if ui.button("送信").clicked() {
+                    action = Some(CoreCommand::HeldDecide {
+                        session_id: session_id.clone(),
+                        held_id: item.id,
+                        send: true,
+                    });
+                }
+                if ui.button("破棄").clicked() {
+                    action = Some(CoreCommand::HeldDecide {
+                        session_id: session_id.clone(),
+                        held_id: item.id,
+                        send: false,
+                    });
+                }
+            });
+        }
+        if interrupt {
+            self.pending_interrupt = Some(session_id);
+        }
+        if let Some(command) = action {
+            if let Some(core) = &self.core {
+                let _ = core.commands.send(command);
+            }
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(session_id) = self.pending_interrupt.clone() {
+            let mut decision: Option<bool> = None;
+            egui::Window::new("実行の中断確認")
+                .resizable(false)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label("実行中のコマンドを中断します。子プロセスも終了します。");
+                    ui.horizontal(|ui| {
+                        if ui.button("中断する").clicked() {
+                            decision = Some(true);
+                        }
+                        if ui.button("キャンセル").clicked() {
+                            decision = Some(false);
+                        }
+                    });
+                });
+            match decision {
+                Some(true) => {
+                    self.pending_interrupt = None;
+                    if let Some(core) = &self.core {
+                        let _ = core.commands.send(CoreCommand::Interrupt { session_id });
+                    }
+                }
+                Some(false) => self.pending_interrupt = None,
+                None => {}
+            }
+        }
+        if let Some(session_id) = self.pending_lease_confirm.clone() {
+            let mut decision: Option<bool> = None;
+            egui::Window::new("操作権取得の確認")
+                .resizable(false)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(
+                        "対話シェル/REPL型のセッションです。入力した行が新しいコマンドとして実行されます。",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("理解して取得").clicked() {
+                            decision = Some(true);
+                        }
+                        if ui.button("キャンセル").clicked() {
+                            decision = Some(false);
+                        }
+                    });
+                });
+            match decision {
+                Some(true) => {
+                    self.pending_lease_confirm = None;
+                    if let Some(core) = &self.core {
+                        let _ = core.commands.send(CoreCommand::AcquireLease {
+                            session_id,
+                            confirmed: true,
+                        });
+                    }
+                }
+                Some(false) => self.pending_lease_confirm = None,
+                None => {}
+            }
+        }
         if self.show_about {
             let mut open = true;
             egui::Window::new("バージョン情報")
@@ -1650,6 +1847,7 @@ impl eframe::App for App {
             self.close_tab_at(project_index, index);
         }
         ui.separator();
+        self.codex_control_bar(ui);
 
         // Reserve the status bar at the bottom (mockup).
         let status_height = 24.0;
