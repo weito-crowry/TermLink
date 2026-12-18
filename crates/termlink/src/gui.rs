@@ -1,18 +1,20 @@
-//! TermLink GUI: projects, tabs and terminal sessions (M2).
+//! TermLink GUI: projects, tabs and terminal sessions.
 //!
 //! A project groups tabs (R02); each tab is one pwsh session under
-//! ConPTY. M2 is the foundation: project/tab skeleton, session
-//! management, rendering, key encoding and IME. Selection and
-//! scrollback are M3, shell integration and history UI are M4, and
-//! tab-state persistence arrives with M4.
+//! ConPTY. M2 built the foundation (project/tab skeleton, session
+//! management, rendering, key encoding, IME). M3 adds the menu
+//! bar, text selection, copy/paste with multi-line confirmation,
+//! scrollback display and simple search. Shell integration and
+//! history UI are M4, and tab-state persistence arrives with M4.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
+use termlink_terminal::paste::{confirmed_paste_bytes, prepare_paste, PasteAction};
 use termlink_terminal::session::SessionConfig;
 use termlink_terminal::widget;
-use termlink_terminal::{encode_key, Session, TermMode, TerminalSize};
+use termlink_terminal::{encode_key, SelectionType, Session, TermMode, TerminalSize};
 
 struct Tab {
     title: String,
@@ -64,6 +66,19 @@ struct App {
     first_frame_ms: Option<f64>,
     selftest: Option<SelfTest>,
     next_project_number: usize,
+    /// Right-click behaviour (M3 proposal, final specification
+    /// pending real-device confirmation): when enabled, right
+    /// click pastes, or copies when text is selected. Persisted
+    /// settings arrive in M7; this is in-memory for now.
+    right_click_paste: bool,
+    /// Multi-line paste waiting for confirmation: (text, lines).
+    pending_paste: Option<(String, usize)>,
+    show_about: bool,
+    search_open: bool,
+    search_text: String,
+    search_last_line: Option<i32>,
+    search_status: Option<String>,
+    wheel_remainder: f32,
 }
 
 impl App {
@@ -79,6 +94,14 @@ impl App {
             first_frame_ms: None,
             selftest: selftest.map(SelfTest::new),
             next_project_number: 1,
+            right_click_paste: true,
+            pending_paste: None,
+            show_about: false,
+            search_open: false,
+            search_text: String::new(),
+            search_last_line: None,
+            search_status: None,
+            wheel_remainder: 0.0,
         };
         app.add_project();
         app
@@ -135,6 +158,106 @@ impl App {
             .map(|tab| &mut tab.session)
     }
 
+    fn close_active_tab(&mut self) {
+        let project = &mut self.projects[self.active_project];
+        if project.tabs.is_empty() {
+            return;
+        }
+        let index = project.active_tab.min(project.tabs.len() - 1);
+        project.tabs.remove(index);
+        if project.active_tab >= project.tabs.len() && !project.tabs.is_empty() {
+            project.active_tab = project.tabs.len() - 1;
+        }
+    }
+
+    fn cycle_tab(&mut self, forward: bool) {
+        let project = &mut self.projects[self.active_project];
+        if project.tabs.len() < 2 {
+            return;
+        }
+        let len = project.tabs.len();
+        project.active_tab = if forward {
+            (project.active_tab + 1) % len
+        } else {
+            (project.active_tab + len - 1) % len
+        };
+    }
+
+    fn cycle_project(&mut self, forward: bool) {
+        if self.projects.len() < 2 {
+            return;
+        }
+        let len = self.projects.len();
+        self.active_project = if forward {
+            (self.active_project + 1) % len
+        } else {
+            (self.active_project + len - 1) % len
+        };
+    }
+
+    fn copy_selection(&mut self, ctx: &egui::Context) -> bool {
+        let text = self
+            .active_session_mut()
+            .and_then(|session| session.selection_text());
+        match text {
+            Some(text) if !text.is_empty() => {
+                ctx.copy_text(text);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Paste clipboard text into the active session, applying the
+    /// bracketed-paste / multi-line confirmation rules.
+    fn paste_text(&mut self, text: &str) {
+        let bracketed = self
+            .active_session_mut()
+            .map(|session| session.mode().contains(TermMode::BRACKETED_PASTE))
+            .unwrap_or(false);
+        match prepare_paste(text, bracketed) {
+            PasteAction::Send(bytes) => {
+                if let Some(session) = self.active_session_mut() {
+                    session.scroll_bottom();
+                    session.write_str(&bytes);
+                }
+            }
+            PasteAction::Confirm { text, lines } => {
+                self.pending_paste = Some((text, lines));
+            }
+        }
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+            Ok(text) => self.paste_text(&text),
+            Err(_) => {
+                // Empty or non-text clipboard: nothing to paste.
+            }
+        }
+    }
+
+    fn run_search(&mut self) {
+        let needle = self.search_text.clone();
+        if needle.is_empty() {
+            return;
+        }
+        let before = self.search_last_line;
+        let hit = self
+            .active_session_mut()
+            .and_then(|session| session.search(&needle, before));
+        match hit {
+            Some(line) => {
+                self.search_last_line = Some(line);
+                self.search_status = None;
+            }
+            None => {
+                self.search_last_line = None;
+                self.search_status = Some("見つかりませんでした".to_string());
+            }
+        }
+    }
+
     fn handle_input(&mut self, ctx: &egui::Context) {
         if self.selftest.is_some() {
             return;
@@ -143,10 +266,15 @@ impl App {
         for event in events {
             match event {
                 egui::Event::Text(text) => {
+                    if self.search_open {
+                        continue;
+                    }
                     // During IME composition, commit events are the
                     // source of truth; plain text arrives here.
                     if self.ime_preedit.is_empty() {
                         if let Some(session) = self.active_session_mut() {
+                            session.scroll_bottom();
+                            session.clear_selection();
                             session.write_str(&text);
                         }
                     }
@@ -156,18 +284,17 @@ impl App {
                 }
                 egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
                     self.ime_preedit.clear();
-                    if let Some(session) = self.active_session_mut() {
-                        session.write_str(&text);
+                    if !self.search_open {
+                        if let Some(session) = self.active_session_mut() {
+                            session.scroll_bottom();
+                            session.clear_selection();
+                            session.write_str(&text);
+                        }
                     }
                 }
                 egui::Event::Paste(text) => {
-                    if let Some(session) = self.active_session_mut() {
-                        let bracketed = session.mode().contains(TermMode::BRACKETED_PASTE);
-                        if bracketed {
-                            session.write_str(&format!("\x1b[200~{text}\x1b[201~"));
-                        } else {
-                            session.write_str(&text);
-                        }
+                    if !self.search_open {
+                        self.paste_text(&text);
                     }
                 }
                 egui::Event::Key {
@@ -176,14 +303,451 @@ impl App {
                     modifiers,
                     ..
                 } => {
+                    if self.handle_shortcut(ctx, key, modifiers) {
+                        continue;
+                    }
+                    if self.search_open {
+                        continue;
+                    }
                     if let Some(session) = self.active_session_mut() {
                         let app_cursor = session.mode().contains(TermMode::APP_CURSOR);
                         if let Some(sequence) = encode_key(key, modifiers, app_cursor) {
+                            session.scroll_bottom();
+                            session.clear_selection();
                             session.write_str(&sequence);
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// GUI shortcuts, intercepted before terminal encoding.
+    /// Ctrl+C stays SIGINT; copy/paste use Ctrl+Shift+C/V as in
+    /// other terminals. Returns true when handled.
+    fn handle_shortcut(
+        &mut self,
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) -> bool {
+        if modifiers.ctrl && modifiers.shift && !modifiers.alt {
+            match key {
+                egui::Key::C => {
+                    self.copy_selection(ctx);
+                    return true;
+                }
+                egui::Key::V => {
+                    self.paste_from_clipboard();
+                    return true;
+                }
+                egui::Key::A => {
+                    if let Some(session) = self.active_session_mut() {
+                        session.select_all();
+                    }
+                    return true;
+                }
+                egui::Key::F => {
+                    self.search_open = !self.search_open;
+                    self.search_last_line = None;
+                    self.search_status = None;
+                    return true;
+                }
+                egui::Key::T => {
+                    self.add_tab();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if modifiers.shift && !modifiers.ctrl && !modifiers.alt {
+            match key {
+                egui::Key::PageUp => {
+                    if let Some(session) = self.active_session_mut() {
+                        session.scroll_page(true);
+                    }
+                    return true;
+                }
+                egui::Key::PageDown => {
+                    if let Some(session) = self.active_session_mut() {
+                        session.scroll_page(false);
+                    }
+                    return true;
+                }
+                egui::Key::Home => {
+                    if let Some(session) = self.active_session_mut() {
+                        session.scroll_top();
+                    }
+                    return true;
+                }
+                egui::Key::End => {
+                    if let Some(session) = self.active_session_mut() {
+                        session.scroll_bottom();
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.search_open && key == egui::Key::Escape {
+            self.search_open = false;
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    NewTab,
+    AddProject,
+    CloseTab,
+    Quit,
+    Copy,
+    Paste,
+    SelectAll,
+    ClearSelection,
+    Search,
+    ToggleRightClickPaste,
+    NextTab,
+    PrevTab,
+    NextProject,
+    PrevProject,
+    ScrollTop,
+    ScrollBottom,
+    About,
+}
+
+impl App {
+    fn apply_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
+        match action {
+            MenuAction::NewTab => self.add_tab(),
+            MenuAction::AddProject => self.add_project(),
+            MenuAction::CloseTab => self.close_active_tab(),
+            MenuAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            MenuAction::Copy => {
+                self.copy_selection(ctx);
+            }
+            MenuAction::Paste => self.paste_from_clipboard(),
+            MenuAction::SelectAll => {
+                if let Some(session) = self.active_session_mut() {
+                    session.select_all();
+                }
+            }
+            MenuAction::ClearSelection => {
+                if let Some(session) = self.active_session_mut() {
+                    session.clear_selection();
+                }
+            }
+            MenuAction::Search => {
+                self.search_open = true;
+                self.search_last_line = None;
+            }
+            MenuAction::ToggleRightClickPaste => {
+                self.right_click_paste = !self.right_click_paste;
+            }
+            MenuAction::NextTab => self.cycle_tab(true),
+            MenuAction::PrevTab => self.cycle_tab(false),
+            MenuAction::NextProject => self.cycle_project(true),
+            MenuAction::PrevProject => self.cycle_project(false),
+            MenuAction::ScrollTop => {
+                if let Some(session) = self.active_session_mut() {
+                    session.scroll_top();
+                }
+            }
+            MenuAction::ScrollBottom => {
+                if let Some(session) = self.active_session_mut() {
+                    session.scroll_bottom();
+                }
+            }
+            MenuAction::About => self.show_about = true,
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let has_selection = self
+            .projects
+            .get(self.active_project)
+            .and_then(|project| project.tabs.get(project.active_tab))
+            .map(|tab| tab.session.has_selection())
+            .unwrap_or(false);
+        let right_click_paste = self.right_click_paste;
+        let mut action: Option<MenuAction> = None;
+        egui::Panel::top("menu_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.menu_button("ファイル", |ui| {
+                    if ui.button("新規タブ  Ctrl+Shift+T").clicked() {
+                        action = Some(MenuAction::NewTab);
+                        ui.close();
+                    }
+                    if ui.button("プロジェクト追加").clicked() {
+                        action = Some(MenuAction::AddProject);
+                        ui.close();
+                    }
+                    if ui.button("タブを閉じる").clicked() {
+                        action = Some(MenuAction::CloseTab);
+                        ui.close();
+                    }
+                    ui.separator();
+                    // Settings screen is M7; shown disabled so the
+                    // menu shape is stable.
+                    ui.add_enabled(false, egui::Button::new("設定（M7）"));
+                    ui.separator();
+                    if ui.button("終了").clicked() {
+                        action = Some(MenuAction::Quit);
+                        ui.close();
+                    }
+                });
+                ui.menu_button("編集", |ui| {
+                    if ui
+                        .add_enabled(has_selection, egui::Button::new("コピー  Ctrl+Shift+C"))
+                        .clicked()
+                    {
+                        action = Some(MenuAction::Copy);
+                        ui.close();
+                    }
+                    if ui.button("貼り付け  Ctrl+Shift+V").clicked() {
+                        action = Some(MenuAction::Paste);
+                        ui.close();
+                    }
+                    if ui.button("すべて選択  Ctrl+Shift+A").clicked() {
+                        action = Some(MenuAction::SelectAll);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(has_selection, egui::Button::new("選択解除"))
+                        .clicked()
+                    {
+                        action = Some(MenuAction::ClearSelection);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("検索  Ctrl+Shift+F").clicked() {
+                        action = Some(MenuAction::Search);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let mut checked = right_click_paste;
+                    if ui
+                        .checkbox(&mut checked, "右クリックで貼り付け（選択中はコピー）")
+                        .changed()
+                    {
+                        action = Some(MenuAction::ToggleRightClickPaste);
+                    }
+                });
+                ui.menu_button("表示", |ui| {
+                    if ui.button("次のタブ").clicked() {
+                        action = Some(MenuAction::NextTab);
+                        ui.close();
+                    }
+                    if ui.button("前のタブ").clicked() {
+                        action = Some(MenuAction::PrevTab);
+                        ui.close();
+                    }
+                    if ui.button("次のプロジェクト").clicked() {
+                        action = Some(MenuAction::NextProject);
+                        ui.close();
+                    }
+                    if ui.button("前のプロジェクト").clicked() {
+                        action = Some(MenuAction::PrevProject);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("最上部へスクロール  Shift+Home").clicked() {
+                        action = Some(MenuAction::ScrollTop);
+                        ui.close();
+                    }
+                    if ui.button("最下部へスクロール  Shift+End").clicked() {
+                        action = Some(MenuAction::ScrollBottom);
+                        ui.close();
+                    }
+                });
+                ui.menu_button("ヘルプ", |ui| {
+                    if ui.button("バージョン情報").clicked() {
+                        action = Some(MenuAction::About);
+                        ui.close();
+                    }
+                });
+            });
+        });
+        if let Some(action) = action {
+            let ctx = ui.ctx().clone();
+            self.apply_menu_action(&ctx, action);
+        }
+    }
+
+    fn search_bar(&mut self, ui: &mut egui::Ui) {
+        if !self.search_open {
+            return;
+        }
+        let mut run = false;
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.label("検索:");
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.search_text)
+                    .desired_width(240.0)
+                    .hint_text("スクロールバックを検索"),
+            );
+            edit.request_focus();
+            if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                run = true;
+            }
+            if ui.button("次へ").clicked() {
+                run = true;
+            }
+            if ui.button("閉じる").clicked() {
+                close = true;
+            }
+            if let Some(status) = &self.search_status {
+                ui.label(status.clone());
+            }
+        });
+        if run {
+            self.run_search();
+        }
+        if close {
+            self.search_open = false;
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.show_about {
+            let mut open = true;
+            egui::Window::new("バージョン情報")
+                .open(&mut open)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(format!("TermLink {}", env!("CARGO_PKG_VERSION")));
+                    ui.label("Windows向け軽量ターミナル（開発中）");
+                });
+            self.show_about = open;
+        }
+        if let Some((text, lines)) = self.pending_paste.clone() {
+            let mut decision: Option<bool> = None;
+            egui::Window::new("複数行の貼り付け確認")
+                .resizable(false)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "{lines}行のテキストを貼り付けます。改行ごとにコマンドが実行されます。"
+                    ));
+                    let preview: String = text.chars().take(400).collect();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut preview.as_str())
+                            .desired_rows(6)
+                            .desired_width(420.0),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("貼り付ける").clicked() {
+                            decision = Some(true);
+                        }
+                        if ui.button("キャンセル").clicked() {
+                            decision = Some(false);
+                        }
+                    });
+                });
+            match decision {
+                Some(true) => {
+                    self.pending_paste = None;
+                    if let Some(session) = self.active_session_mut() {
+                        session.scroll_bottom();
+                        session.write_str(&confirmed_paste_bytes(&text));
+                    }
+                }
+                Some(false) => self.pending_paste = None,
+                None => {}
+            }
+        }
+    }
+
+    /// Mouse interaction on the terminal area: drag selection,
+    /// double/triple click, right-click copy/paste, wheel scroll.
+    fn terminal_mouse(
+        &mut self,
+        ctx: &egui::Context,
+        response: &egui::Response,
+        rect: egui::Rect,
+        cell_w: f32,
+    ) {
+        if self.selftest.is_some() {
+            return;
+        }
+        let (size, offset) = match self
+            .projects
+            .get(self.active_project)
+            .and_then(|project| project.tabs.get(project.active_tab))
+        {
+            Some(tab) => (tab.session.size(), tab.session.display_offset()),
+            None => return,
+        };
+        let pointer = response.interact_pointer_pos();
+        if response.triple_clicked() {
+            if let Some(pos) = pointer {
+                let (point, side) = widget::cell_at(pos, rect, cell_w, size, offset);
+                if let Some(session) = self.active_session_mut() {
+                    session.start_selection(point, side, SelectionType::Lines);
+                }
+            }
+        } else if response.double_clicked() {
+            if let Some(pos) = pointer {
+                let (point, side) = widget::cell_at(pos, rect, cell_w, size, offset);
+                if let Some(session) = self.active_session_mut() {
+                    session.start_selection(point, side, SelectionType::Semantic);
+                }
+            }
+        } else if response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(pos) = pointer {
+                let (point, side) = widget::cell_at(pos, rect, cell_w, size, offset);
+                if let Some(session) = self.active_session_mut() {
+                    session.start_selection(point, side, SelectionType::Simple);
+                }
+            }
+        } else if response.dragged_by(egui::PointerButton::Primary) {
+            if let Some(pos) = pointer {
+                let (point, side) = widget::cell_at(pos, rect, cell_w, size, offset);
+                if let Some(session) = self.active_session_mut() {
+                    session.update_selection(point, side);
+                }
+            }
+        } else if response.drag_stopped_by(egui::PointerButton::Primary) {
+            if let Some(session) = self.active_session_mut() {
+                if !session.has_selection() {
+                    session.clear_selection();
+                }
+            }
+        } else if response.clicked_by(egui::PointerButton::Primary) {
+            if let Some(session) = self.active_session_mut() {
+                session.clear_selection();
+            }
+        }
+        if response.clicked_by(egui::PointerButton::Secondary) && self.right_click_paste {
+            let has_selection = self
+                .active_session_mut()
+                .map(|session| session.has_selection())
+                .unwrap_or(false);
+            if has_selection {
+                if self.copy_selection(ctx) {
+                    if let Some(session) = self.active_session_mut() {
+                        session.clear_selection();
+                    }
+                }
+            } else {
+                self.paste_from_clipboard();
+            }
+        }
+        if response.hovered() {
+            let delta = ctx.input(|input| input.smooth_scroll_delta.y);
+            if delta != 0.0 {
+                self.wheel_remainder += delta;
+                let lines = (self.wheel_remainder / widget::CELL_HEIGHT).trunc();
+                if lines != 0.0 {
+                    self.wheel_remainder -= lines * widget::CELL_HEIGHT;
+                    if let Some(session) = self.active_session_mut() {
+                        session.scroll_lines(lines as i32);
+                    }
+                }
             }
         }
     }
@@ -205,6 +769,9 @@ impl eframe::App for App {
             ctx.request_repaint();
             self.step_selftest();
         }
+
+        self.menu_bar(ui);
+        self.search_bar(ui);
 
         // Project bar.
         ui.horizontal(|ui| {
@@ -272,11 +839,12 @@ impl eframe::App for App {
                 }
             }
         }
-        let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
         if response.clicked() {
             ui.ctx()
                 .memory_mut(|memory| memory.request_focus(response.id));
         }
+        self.terminal_mouse(&ctx, &response, rect, cell_w);
         let project = &self.projects[self.active_project];
         if let Some(tab) = project.tabs.get(project.active_tab) {
             widget::draw_session(ui, rect, &tab.session, &self.ime_preedit, cell_w);
@@ -289,11 +857,12 @@ impl eframe::App for App {
                 egui::Color32::WHITE,
             );
         }
+        self.dialogs(&ctx);
     }
 }
 
 // ---------------------------------------------------------------------------
-// Selftest: automated M2 verification (TUI display, resize, keys,
+// Selftest: automated verification (TUI display, resize, keys,
 // large output). Drives pwsh through the PTY and checks the grid.
 // ---------------------------------------------------------------------------
 
@@ -528,6 +1097,37 @@ impl App {
                         .map(|t| t.elapsed().as_secs_f64() * 1000.0)
                         .unwrap_or(0.0);
                     st.record("flood_5000_lines_ms", format!("{ms:.0}"));
+                    // M3: scrollback, selection and search over the
+                    // flooded output, checked programmatically.
+                    let mut scrollback_ok = false;
+                    let mut selection_ok = false;
+                    let mut search_ok = false;
+                    if let Some(session) = self.active_session_mut() {
+                        let history = session.history_size();
+                        session.scroll_top();
+                        scrollback_ok = history > 0
+                            && session.display_offset() == history
+                            && session.grid_text().contains("flood-line-");
+                        session.select_all();
+                        selection_ok = session
+                            .selection_text()
+                            .map(|text| {
+                                text.contains("flood-line-1") && text.contains("FLOOD-DONE")
+                            })
+                            .unwrap_or(false);
+                        session.clear_selection();
+                        search_ok = session.search("flood-line-123", None).is_some()
+                            && session
+                                .selection_text()
+                                .map(|text| text.contains("flood-line-123"))
+                                .unwrap_or(false);
+                        session.clear_selection();
+                        session.scroll_bottom();
+                    }
+                    let st = self.selftest.as_mut().unwrap();
+                    st.record("scrollback_top_visible", scrollback_ok);
+                    st.record("selection_all_contains", selection_ok);
+                    st.record("search_hit", search_ok);
                     self.add_tab();
                     self.send("Write-Output ('SECOND-' + 'TAB-MARKER')\r");
                     self.selftest.as_mut().unwrap().goto(Phase::SecondTab);

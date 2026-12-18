@@ -1,11 +1,11 @@
 //! Grid rendering and IME integration for a session.
 //!
 //! Rendering is cell based: background runs, glyphs, cursor block,
-//! and the IME preedit overlay at the cursor. Selection, copy and
-//! scrollback UI are M3; this module is the M2 foundation they build
-//! on.
+//! selection highlight, scrollbar, and the IME preedit overlay at
+//! the cursor. M3 adds scrollback display (the view honours the
+//! grid display offset) and selection rendering.
 
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use eframe::egui;
@@ -38,6 +38,30 @@ pub fn cells_for_size(avail: egui::Vec2, cell_w: f32) -> TerminalSize {
         rows: ((avail.y / CELL_HEIGHT) as usize).clamp(5, 200) as u16,
     }
 }
+
+/// Map a pointer position inside the terminal rect to a grid
+/// point and side, honouring the scrollback display offset.
+/// Positions outside the rect clamp to the nearest cell, which is
+/// what drag selection wants.
+pub fn cell_at(
+    pos: egui::Pos2,
+    rect: egui::Rect,
+    cell_w: f32,
+    size: TerminalSize,
+    display_offset: usize,
+) -> (Point, Side) {
+    let col = ((pos.x - rect.min.x) / cell_w).floor();
+    let col = col.clamp(0.0, (size.columns.max(1) - 1) as f32) as usize;
+    let frac = ((pos.x - rect.min.x) / cell_w).fract();
+    let side = if frac < 0.5 { Side::Left } else { Side::Right };
+    let row = ((pos.y - rect.min.y) / CELL_HEIGHT).floor();
+    let row = row.clamp(0.0, (size.rows.max(1) - 1) as f32) as i32;
+    let line = Line(row - display_offset as i32);
+    (Point::new(line, Column(col)), side)
+}
+
+const SELECTION_BG: egui::Color32 = egui::Color32::from_rgb(0x3d, 0x59, 0xa1);
+const SELECTION_FG: egui::Color32 = egui::Color32::WHITE;
 
 /// egui's bundled fonts have no Japanese glyphs, so add a system
 /// font as fallback (read-only; nothing is installed). Returns the
@@ -84,10 +108,17 @@ pub fn draw_session(
 
     let size = session.size();
     let grid = session.term().grid();
+    let offset = grid.display_offset() as i32;
+    let selection = session
+        .term()
+        .selection
+        .as_ref()
+        .and_then(|selection| selection.to_range(session.term()));
     let font = terminal_font();
     for row in 0..size.rows as usize {
         for col in 0..size.columns as usize {
-            let cell = &grid[Line(row as i32)][Column(col)];
+            let line = Line(row as i32 - offset);
+            let cell = &grid[line][Column(col)];
             if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                 continue;
             }
@@ -102,6 +133,13 @@ pub fn draw_session(
             }
             if cell.flags.contains(Flags::DIM) {
                 fg = fg.gamma_multiply(0.6);
+            }
+            let selected = selection
+                .map(|range| range.contains(Point::new(line, Column(col))))
+                .unwrap_or(false);
+            if selected {
+                bg = SELECTION_BG;
+                fg = SELECTION_FG;
             }
             if bg != background {
                 let width = if cell.flags.contains(Flags::WIDE_CHAR) {
@@ -128,17 +166,23 @@ pub fn draw_session(
     }
 
     let cursor = grid.cursor.point;
+    // The cursor sits on the live screen; when scrolled up it is
+    // below the view and is not drawn.
+    let cursor_visible = offset == 0;
     let cursor_pos = egui::pos2(
         rect.min.x + cursor.column.0 as f32 * cell_w,
-        rect.min.y + cursor.line.0 as f32 * CELL_HEIGHT,
+        rect.min.y + (cursor.line.0 + offset) as f32 * CELL_HEIGHT,
     );
     let cursor_rect = egui::Rect::from_min_size(cursor_pos, egui::vec2(cell_w, CELL_HEIGHT));
-    painter.rect_stroke(
-        cursor_rect,
-        0.0,
-        egui::Stroke::new(1.0, named_color(NamedColor::Cursor)),
-        egui::StrokeKind::Inside,
-    );
+    if cursor_visible {
+        painter.rect_stroke(
+            cursor_rect,
+            0.0,
+            egui::Stroke::new(1.0, named_color(NamedColor::Cursor)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    draw_scrollbar(&painter, rect, session);
 
     ui.ctx().output_mut(|output| {
         output.ime = Some(egui::output::IMEOutput {
@@ -149,7 +193,7 @@ pub fn draw_session(
         });
     });
 
-    if !ime_preedit.is_empty() {
+    if !ime_preedit.is_empty() && cursor_visible {
         let galley =
             painter.layout_no_wrap(ime_preedit.to_string(), font.clone(), egui::Color32::WHITE);
         let bg_rect = egui::Rect::from_min_size(
@@ -172,6 +216,31 @@ pub fn draw_session(
             egui::Stroke::new(1.0, egui::Color32::WHITE),
         );
     }
+}
+
+/// Thin scrollbar on the right edge, shown only when scrollback
+/// exists. Display only in M3; scrolling is wheel / keys / menu.
+fn draw_scrollbar(painter: &egui::Painter, rect: egui::Rect, session: &Session) {
+    let history = session.history_size();
+    if history == 0 {
+        return;
+    }
+    let rows = session.size().rows as f32;
+    let total = history as f32 + rows;
+    let track = egui::Rect::from_min_max(
+        egui::pos2(rect.max.x - 6.0, rect.min.y),
+        egui::pos2(rect.max.x - 2.0, rect.max.y),
+    );
+    painter.rect_filled(track, 2.0, egui::Color32::from_rgb(0x2a, 0x2d, 0x3f));
+    let thumb_h = (rect.height() * rows / total).max(16.0);
+    let offset = session.display_offset() as f32;
+    let travel = (rect.height() - thumb_h).max(0.0);
+    let thumb_y = rect.min.y + travel * (1.0 - offset / history as f32);
+    let thumb = egui::Rect::from_min_size(
+        egui::pos2(track.min.x, thumb_y),
+        egui::vec2(track.width(), thumb_h),
+    );
+    painter.rect_filled(thumb, 2.0, egui::Color32::from_rgb(0x56, 0x5f, 0x89));
 }
 
 fn color32(color: Color) -> egui::Color32 {
@@ -238,4 +307,27 @@ fn indexed_color(index: u8) -> egui::Color32 {
     let index = index - 16;
     let conv = |value: u8| if value == 0 { 0 } else { 55 + value * 40 };
     egui::Color32::from_rgb(conv(index / 36), conv((index / 6) % 6), conv(index % 6))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cell_at_maps_position_and_offset() {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(800.0, 400.0));
+        let size = TerminalSize {
+            columns: 80,
+            rows: 24,
+        };
+        let (point, side) = cell_at(egui::pos2(100.0, 50.0), rect, 10.0, size, 0);
+        assert_eq!(point, Point::new(Line(0), Column(0)));
+        assert_eq!(side, Side::Left);
+        // Scrolled up 10 lines: the top visible row is history.
+        let (point, _) = cell_at(egui::pos2(135.0, 50.0 + CELL_HEIGHT), rect, 10.0, size, 10);
+        assert_eq!(point, Point::new(Line(-9), Column(3)));
+        // Outside positions clamp to the nearest cell.
+        let (point, _) = cell_at(egui::pos2(-50.0, 9999.0), rect, 10.0, size, 0);
+        assert_eq!(point, Point::new(Line(23), Column(0)));
+    }
 }

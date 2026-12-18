@@ -7,6 +7,10 @@ description = "TermLink single-executable entry point (GUI / proxy / hook multi-
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit", "links", "system_fonts"] }
+# Clipboard read for menu / right-click paste (egui only exposes
+# copy and Ctrl+V paste events). Same version eframe already
+# pulls in transitively.
+arboard = "3"
 termlink-core = { path = "../termlink-core" }
 termlink-proxy = { path = "../termlink-proxy" }
 termlink-terminal = { path = "../termlink-terminal" }

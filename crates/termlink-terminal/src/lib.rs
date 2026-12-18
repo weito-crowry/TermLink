@@ -6,14 +6,17 @@
 //! low memory, and Japanese IME input confirmed on real hardware.
 //!
 //! M2 builds the foundation: session management, grid rendering,
-//! key encoding, font fallback and IME integration. Selection,
-//! copy/paste quality and scrollback UI are M3; shell integration
-//! and history UI are M4.
+//! key encoding, font fallback and IME integration. M3 adds
+//! selection, copy/paste (bracketed paste, multi-line
+//! confirmation), scrollback display and simple search. Shell
+//! integration and history UI are M4.
 
 pub mod keys;
+pub mod paste;
 pub mod session;
 pub mod widget;
 
+pub use alacritty_terminal::selection::SelectionType;
 pub use alacritty_terminal::term::TermMode;
 pub use keys::encode_key;
 pub use session::{Session, SessionConfig};

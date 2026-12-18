@@ -2860,6 +2860,7 @@ dependencies = [
 name = "termlink"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "eframe",
  "termlink-core",
  "termlink-proxy",

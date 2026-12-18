@@ -18,7 +18,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
@@ -209,6 +211,107 @@ impl Session {
         &self.term
     }
 
+    pub fn term_mut(&mut self) -> &mut Term<PtyWriteListener> {
+        &mut self.term
+    }
+
+    /// Lines of scrollback history currently held.
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    /// How far the view is scrolled up from the bottom (0 = live).
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    /// Scroll the view by `delta` lines (positive = up into
+    /// history). Returns the new display offset.
+    pub fn scroll_lines(&mut self, delta: i32) -> usize {
+        self.term.scroll_display(Scroll::Delta(delta));
+        self.display_offset()
+    }
+
+    pub fn scroll_page(&mut self, up: bool) -> usize {
+        self.term
+            .scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
+        self.display_offset()
+    }
+
+    pub fn scroll_top(&mut self) -> usize {
+        self.term.scroll_display(Scroll::Top);
+        self.display_offset()
+    }
+
+    pub fn scroll_bottom(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
+    }
+
+    /// Start a selection at a grid point. `ty` is Simple for drag,
+    /// Semantic for double-click (word), Lines for triple-click.
+    pub fn start_selection(&mut self, point: Point, side: Side, ty: SelectionType) {
+        self.term.selection = Some(Selection::new(ty, point, side));
+    }
+
+    pub fn update_selection(&mut self, point: Point, side: Side) {
+        if let Some(selection) = &mut self.term.selection {
+            selection.update(point, side);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.term
+            .selection
+            .as_ref()
+            .map(|selection| !selection.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Selected text, with wrapped lines rejoined and wide
+    /// characters intact. `None` when nothing is selected.
+    pub fn selection_text(&self) -> Option<String> {
+        self.term.selection_to_string()
+    }
+
+    /// Select the whole scrollback plus screen.
+    pub fn select_all(&mut self) {
+        let top = Point::new(Line(-(self.history_size() as i32)), Column(0));
+        let bottom = Point::new(
+            Line(self.size.rows.saturating_sub(1) as i32),
+            Column(self.size.columns.saturating_sub(1) as usize),
+        );
+        let mut selection = Selection::new(SelectionType::Simple, top, Side::Left);
+        selection.update(bottom, Side::Right);
+        self.term.selection = Some(selection);
+    }
+
+    /// Find `needle` in scrollback + screen, searching upward
+    /// from `before` (exclusive) when given. On a hit, scrolls
+    /// the line into view, selects the match, and returns its
+    /// grid line. Case-insensitive for ASCII.
+    pub fn search(&mut self, needle: &str, before: Option<i32>) -> Option<i32> {
+        let hit = search_grid(&self.term, needle, before)?;
+        let (line, start_col, end_col) = hit;
+        // Bring the line into view: display_offset such that the
+        // line is visible, ideally near the top third.
+        let rows = self.size.rows as i32;
+        let target_offset = (-line + rows / 3).clamp(0, self.history_size() as i32);
+        let delta = target_offset - self.display_offset() as i32;
+        if delta != 0 {
+            self.scroll_lines(delta);
+        }
+        let start = Point::new(Line(line), Column(start_col));
+        let end = Point::new(Line(line), Column(end_col));
+        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+        selection.update(end, Side::Right);
+        self.term.selection = Some(selection);
+        Some(line)
+    }
+
     /// Current terminal modes (application cursor, bracketed paste...).
     /// Note ALT_SCREEN is not observable through ConPTY.
     pub fn mode(&self) -> TermMode {
@@ -247,14 +350,16 @@ impl Drop for Session {
     }
 }
 
-/// Extract visible lines from a grid. Shared with tests.
+/// Extract visible lines from a grid, honouring the scrollback
+/// display offset. Shared with tests and the selftest.
 pub fn grid_lines<T>(term: &Term<T>, size: TerminalSize) -> Vec<String> {
     let grid = term.grid();
+    let offset = grid.display_offset() as i32;
     let mut lines = Vec::with_capacity(size.rows as usize);
     for row in 0..size.rows as usize {
         let mut line = String::new();
         for col in 0..size.columns as usize {
-            let cell = &grid[Line(row as i32)][Column(col)];
+            let cell = &grid[Line(row as i32 - offset)][Column(col)];
             if cell
                 .flags
                 .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
@@ -266,4 +371,110 @@ pub fn grid_lines<T>(term: &Term<T>, size: TerminalSize) -> Vec<String> {
         lines.push(line.trim_end().to_string());
     }
     lines
+}
+
+/// Search a grid (history + screen) for `needle`, upward from
+/// `before` (exclusive) or from the bottom when `None`. Returns
+/// (line, start_column, end_column) in grid coordinates. Column
+/// mapping accounts for wide characters occupying two cells.
+pub fn search_grid<T>(
+    term: &Term<T>,
+    needle: &str,
+    before: Option<i32>,
+) -> Option<(i32, usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+    let grid = term.grid();
+    let history = grid.history_size() as i32;
+    let rows = grid.screen_lines() as i32;
+    let columns = grid.columns();
+    let needle_lower = needle.to_lowercase();
+    let top = -history;
+    let bottom = rows - 1;
+    let start_line = before.map(|line| line - 1).unwrap_or(bottom);
+    let mut line = start_line.min(bottom);
+    // Two passes: upward from the start, then wrap to the bottom.
+    for pass in 0..2 {
+        let (from, to) = if pass == 0 {
+            (line, top)
+        } else {
+            (bottom, start_line + 1)
+        };
+        let mut current = from;
+        while current >= to {
+            // Build the line text with a char-index -> column map.
+            let mut text = String::new();
+            let mut col_of_char: Vec<usize> = Vec::new();
+            for col in 0..columns {
+                let cell = &grid[Line(current)][Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                col_of_char.push(col);
+                text.push(cell.c);
+            }
+            let haystack = text.to_lowercase();
+            if let Some(byte_pos) = haystack.find(&needle_lower) {
+                let char_pos = haystack[..byte_pos].chars().count();
+                let char_len = needle.chars().count();
+                if char_pos + char_len <= col_of_char.len() && char_len > 0 {
+                    let start_col = col_of_char[char_pos];
+                    let end_col = col_of_char[char_pos + char_len - 1];
+                    return Some((current, start_col, end_col));
+                }
+            }
+            current -= 1;
+        }
+        line = bottom;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::vte::ansi::Processor;
+
+    fn term_with(lines: &[&str]) -> Term<VoidListener> {
+        let size = TerminalSize {
+            columns: 40,
+            rows: 5,
+        };
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut processor: Processor = Processor::new();
+        for line in lines {
+            processor.advance(&mut term, format!("{line}\r\n").as_bytes());
+        }
+        term
+    }
+
+    #[test]
+    fn search_finds_in_scrollback_and_wraps() {
+        let mut lines: Vec<String> = (0..20).map(|i| format!("line-{i}")).collect();
+        lines[3] = "needle-here".to_string();
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let term = term_with(&refs);
+        assert!(term.grid().history_size() > 0);
+        let hit = search_grid(&term, "NEEDLE", None).expect("hit");
+        assert_eq!(term.grid()[Line(hit.0)][Column(hit.1)].c, 'n');
+        // Searching above the hit wraps around to the same hit.
+        let wrapped = search_grid(&term, "needle", Some(hit.0)).expect("wrap");
+        assert_eq!(wrapped.0, hit.0);
+        assert!(search_grid(&term, "absent", None).is_none());
+        assert!(search_grid(&term, "", None).is_none());
+    }
+
+    #[test]
+    fn search_columns_account_for_wide_characters() {
+        let term = term_with(&["日本語abc"]);
+        let hit = search_grid(&term, "abc", None).expect("hit");
+        // Three wide chars occupy columns 0..6, so 'a' is column 6.
+        assert_eq!(hit.1, 6);
+        assert_eq!(hit.2, 8);
+    }
 }
