@@ -58,6 +58,7 @@ pub enum CoreEvent {
     Lease {
         session_id: String,
         lease_owner: String,
+        #[allow(dead_code)]
         epoch: u64,
         interactive: bool,
         held: Vec<HeldItem>,
@@ -149,6 +150,7 @@ pub enum CoreCommand {
         query: String,
         source: String,
     },
+    #[allow(dead_code)]
     GetTabState,
     SetTabState {
         jsonl: String,
