@@ -1,0 +1,95 @@
+//! TermLink single-executable entry point.
+//!
+//! One executable serves three roles, selected by the first argument:
+//!
+//! - no argument, or `gui`: the terminal GUI (M2)
+//! - `proxy`: the command proxy used by the Codex hook rewrite (M5)
+//! - `hook`: the Codex `PreToolUse` / `PostToolUse` handler (M5)
+//!
+//! Keeping one executable at a stable path matters: hook trust is
+//! recorded against the exact hook definition, so a moving path or a
+//! changing definition forces re-trust. Unimplemented roles fail
+//! loudly instead of pretending to succeed.
+
+use std::env;
+use std::process::ExitCode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Gui,
+    Proxy,
+    Hook,
+    Help,
+    Version,
+}
+
+fn parse_role(args: &[String]) -> Result<Role, String> {
+    match args.first().map(String::as_str) {
+        None | Some("gui") => Ok(Role::Gui),
+        Some("proxy") => Ok(Role::Proxy),
+        Some("hook") => Ok(Role::Hook),
+        Some("--help" | "-h" | "help") => Ok(Role::Help),
+        Some("--version" | "-V" | "version") => Ok(Role::Version),
+        Some(other) => Err(format!("unknown role: {other}")),
+    }
+}
+
+fn print_help() {
+    println!("TermLink - lightweight Windows terminal with Codex command relay");
+    println!();
+    println!("Usage:");
+    println!("  termlink          start the GUI");
+    println!("  termlink gui      start the GUI");
+    println!("  termlink proxy    run as the command proxy (used by hooks)");
+    println!("  termlink hook     run as the Codex hook handler");
+    println!("  termlink --help   show this help");
+    println!("  termlink --version");
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match parse_role(&args) {
+        Ok(Role::Help) => {
+            print_help();
+            ExitCode::SUCCESS
+        }
+        Ok(Role::Version) => {
+            println!("termlink {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Ok(role) => {
+            eprintln!("termlink: {role:?} role is not implemented yet");
+            ExitCode::from(2)
+        }
+        Err(message) => {
+            eprintln!("termlink: {message}");
+            print_help();
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn no_argument_is_gui() {
+        assert_eq!(parse_role(&args(&[])), Ok(Role::Gui));
+    }
+
+    #[test]
+    fn roles_parse() {
+        assert_eq!(parse_role(&args(&["proxy"])), Ok(Role::Proxy));
+        assert_eq!(parse_role(&args(&["hook"])), Ok(Role::Hook));
+    }
+
+    #[test]
+    fn unknown_role_is_an_error() {
+        assert!(parse_role(&args(&["bogus"])).is_err());
+    }
+}

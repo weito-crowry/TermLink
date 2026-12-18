@@ -1,0 +1,81 @@
+//! TermLink core types.
+//!
+//! This crate owns configuration, history, observation and log-policy
+//! types shared by the GUI, the command proxy and the hook handler.
+//! M0 only establishes the crate boundary and the log-policy defaults
+//! from the design document; persistence arrives in M1.
+
+/// How command output bodies are recorded.
+///
+/// The design default is to not persist output bodies. Recording can be
+/// enabled with explicit caps so a single runaway command cannot fill
+/// the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputBodyPolicy {
+    /// Display only; do not persist the output body.
+    Disabled,
+    /// Persist with per-run and total caps, in bytes.
+    Capped {
+        per_run_bytes: u64,
+        total_bytes: u64,
+    },
+}
+
+impl Default for OutputBodyPolicy {
+    fn default() -> Self {
+        OutputBodyPolicy::Disabled
+    }
+}
+
+/// Log recording policy.
+///
+/// History (commands), observation events and output bodies are
+/// recorded separately and configured separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogPolicy {
+    /// Maximum number of history entries kept.
+    pub history_limit: usize,
+    /// Output body recording policy.
+    pub output_body: OutputBodyPolicy,
+    /// Whether recording can be paused or excluded per project.
+    pub allow_recording_opt_out: bool,
+}
+
+impl Default for LogPolicy {
+    fn default() -> Self {
+        LogPolicy {
+            history_limit: 20_000,
+            output_body: OutputBodyPolicy::Disabled,
+            allow_recording_opt_out: true,
+        }
+    }
+}
+
+/// A single executed command, as recorded in history and observation
+/// metadata. The output body itself is stored separately, if at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionRecord {
+    /// Unique id for this execution; required on every chunk record.
+    pub execution_id: String,
+    /// The command line as executed.
+    pub command: String,
+    /// Working directory the command ran in.
+    pub cwd: String,
+    /// Exit code, once the command has finished.
+    pub exit_code: Option<i32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_body_is_disabled_by_default() {
+        assert_eq!(LogPolicy::default().output_body, OutputBodyPolicy::Disabled);
+    }
+
+    #[test]
+    fn recording_opt_out_is_allowed_by_default() {
+        assert!(LogPolicy::default().allow_recording_opt_out);
+    }
+}

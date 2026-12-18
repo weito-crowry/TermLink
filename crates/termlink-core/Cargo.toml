@@ -1,0 +1,11 @@
+[package]
+name = "termlink-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TermLink core types: configuration, history, observation and log policy"
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "termlink-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TermLink command proxy and Codex hook handling"
+
+[dependencies]
+termlink-core = { path = "../termlink-core" }
+
+[lints]
+workspace = true

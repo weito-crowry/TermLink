@@ -1,0 +1,12 @@
+[package]
+name = "termlink-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TermLink terminal widget (engine, rendering and input)"
+
+[dependencies]
+termlink-core = { path = "../termlink-core" }
+
+[lints]
+workspace = true
