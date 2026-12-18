@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::json::{base64_decode, base64_encode, decode_object, encode_object, JsonValue};
+use crate::settings::AppSettings;
 use crate::{LogPolicy, OutputBodyPolicy};
 
 /// One history record. Multi-line commands stay one record.
@@ -762,6 +763,62 @@ impl DataStore {
             }
         }
     }
+
+    /// Remove observation index files older than `max_age`.
+    /// Returns the number of files removed.
+    pub fn cleanup_observations(&self, now: SystemTime, max_age: Duration) -> io::Result<usize> {
+        let mut removed = 0usize;
+        for path in list_jsonl_files(&self.observation_index_dir())? {
+            let modified = fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .unwrap_or(now);
+            let expired = now
+                .duration_since(modified)
+                .map(|age| age > max_age)
+                .unwrap_or(false);
+            if expired {
+                fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Apply the full log-retention policy from settings (M7):
+    /// chunk cleanup (temporary grace when body saving is off,
+    /// retention age plus total cap when on), observation index
+    /// expiry, and pruning this writer's own history segment to
+    /// the configured limit. Other writers' history segments are
+    /// never rewritten (M1 concurrency decision); each writer
+    /// prunes its own segment when it next runs retention.
+    pub fn apply_log_retention(
+        &self,
+        settings: &AppSettings,
+        now: SystemTime,
+    ) -> io::Result<RetentionReport> {
+        let policy = settings.log_policy();
+        // Body saving off: chunk files are temporary display data.
+        // Keep a one-day grace so a just-finished run stays
+        // viewable, then reclaim. Provisional value.
+        let temporary_grace = Duration::from_secs(86_400);
+        let chunks_removed =
+            self.apply_chunk_retention(&policy, now, temporary_grace, settings.retention_age())?;
+        let observations_removed = self.cleanup_observations(now, settings.retention_age())?;
+        let history_pruned = self.prune_own_history(policy.history_limit)?;
+        Ok(RetentionReport {
+            chunks_removed,
+            observations_removed,
+            history_pruned,
+        })
+    }
+}
+
+/// Outcome of one retention pass (M7 log operations).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionReport {
+    pub chunks_removed: usize,
+    pub observations_removed: usize,
+    pub history_pruned: usize,
 }
 
 fn list_jsonl_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
@@ -991,6 +1048,52 @@ mod tests {
         store.save_recording_filter(&filter).unwrap();
         assert_eq!(store.load_recording_filter(), filter);
         assert!(!filter.should_record("proj", "git status"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_log_retention_cleans_chunks_observations_and_history() {
+        let (root, store) = temp_store("a");
+        for index in 0..5 {
+            store
+                .append_history(&record(&index.to_string(), index, "cmd"))
+                .unwrap();
+        }
+        store
+            .append_chunk(&ChunkRecord::Data {
+                execution_id: "exec-old".into(),
+                seq: 0,
+                stream: "stdout".into(),
+                data: vec![b'x'; 10],
+            })
+            .unwrap();
+        store
+            .append_observation(&ObservationEvent::Start {
+                execution_id: "exec-old".into(),
+                ts_ms: 0,
+                command: "cmd".into(),
+                cwd: "C:\\work".into(),
+                project_id: "p1".into(),
+                shell: "pwsh".into(),
+            })
+            .unwrap();
+        let settings = AppSettings {
+            history_limit: 2,
+            retention_days: 30,
+            ..AppSettings::default()
+        };
+        // Far future: temporary chunks (body saving off, one-day
+        // grace) and observations (30-day retention) both expire.
+        let report = store
+            .apply_log_retention(
+                &settings,
+                SystemTime::now() + Duration::from_secs(40 * 86_400),
+            )
+            .unwrap();
+        assert_eq!(report.chunks_removed, 1);
+        assert_eq!(report.observations_removed, 1);
+        assert_eq!(report.history_pruned, 3);
+        assert_eq!(store.read_history().unwrap().records.len(), 2);
         let _ = fs::remove_dir_all(&root);
     }
 

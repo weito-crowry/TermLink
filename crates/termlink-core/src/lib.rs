@@ -9,12 +9,14 @@
 
 pub mod chunk_queue;
 pub mod json;
+pub mod settings;
 pub mod store;
 
 pub use chunk_queue::{ChunkQueue, ChunkQueueConfig, ChunkQueueStats};
+pub use settings::{load_settings, save_settings, settings_path, AppSettings};
 pub use store::{
     atomic_write, search_history, ChunkRecord, DataStore, HistoryRead, HistoryRecord,
-    ObservationEvent, RecordingFilter,
+    ObservationEvent, RecordingFilter, RetentionReport,
 };
 
 /// How command output bodies are recorded.

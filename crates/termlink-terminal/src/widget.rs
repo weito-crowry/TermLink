@@ -16,19 +16,37 @@ use crate::session::Session;
 use crate::view::ViewSession;
 use crate::TerminalSize;
 
-/// Font size used for terminal cells in M2 (settings arrive in M7).
+/// Default font size for terminal cells (M7 settings can change
+/// it; the default stays the provisional 14.0).
 pub const FONT_SIZE: f32 = 14.0;
 /// Cell height in points for [`FONT_SIZE`].
 pub const CELL_HEIGHT: f32 = 17.0;
 
 pub fn terminal_font() -> egui::FontId {
-    egui::FontId::monospace(FONT_SIZE)
+    terminal_font_size(FONT_SIZE)
+}
+
+pub fn terminal_font_size(font_size: f32) -> egui::FontId {
+    egui::FontId::monospace(font_size.clamp(8.0, 32.0))
+}
+
+/// Cell height for a font size, keeping the M2 ratio.
+pub fn cell_height_for(font_size: f32) -> f32 {
+    (font_size.clamp(8.0, 32.0) * CELL_HEIGHT / FONT_SIZE).max(1.0)
 }
 
 /// Measure the monospace cell width with the current fonts.
 pub fn cell_width(ui: &egui::Ui) -> f32 {
+    cell_width_size(ui, FONT_SIZE)
+}
+
+pub fn cell_width_size(ui: &egui::Ui, font_size: f32) -> f32 {
     ui.painter()
-        .layout_no_wrap("M".to_string(), terminal_font(), egui::Color32::WHITE)
+        .layout_no_wrap(
+            "M".to_string(),
+            terminal_font_size(font_size),
+            egui::Color32::WHITE,
+        )
         .size()
         .x
         .max(1.0)
@@ -36,9 +54,13 @@ pub fn cell_width(ui: &egui::Ui) -> f32 {
 
 /// How many whole cells fit in `avail` points.
 pub fn cells_for_size(avail: egui::Vec2, cell_w: f32) -> TerminalSize {
+    cells_for_size_height(avail, cell_w, CELL_HEIGHT)
+}
+
+pub fn cells_for_size_height(avail: egui::Vec2, cell_w: f32, cell_h: f32) -> TerminalSize {
     TerminalSize {
         columns: ((avail.x / cell_w) as usize).clamp(20, 400) as u16,
-        rows: ((avail.y / CELL_HEIGHT) as usize).clamp(5, 200) as u16,
+        rows: ((avail.y / cell_h.max(1.0)) as usize).clamp(5, 200) as u16,
     }
 }
 
@@ -53,11 +75,22 @@ pub fn cell_at(
     size: TerminalSize,
     display_offset: usize,
 ) -> (Point, Side) {
+    cell_at_height(pos, rect, cell_w, CELL_HEIGHT, size, display_offset)
+}
+
+pub fn cell_at_height(
+    pos: egui::Pos2,
+    rect: egui::Rect,
+    cell_w: f32,
+    cell_h: f32,
+    size: TerminalSize,
+    display_offset: usize,
+) -> (Point, Side) {
     let col = ((pos.x - rect.min.x) / cell_w).floor();
     let col = col.clamp(0.0, (size.columns.max(1) - 1) as f32) as usize;
     let frac = ((pos.x - rect.min.x) / cell_w).fract();
     let side = if frac < 0.5 { Side::Left } else { Side::Right };
-    let row = ((pos.y - rect.min.y) / CELL_HEIGHT).floor();
+    let row = ((pos.y - rect.min.y) / cell_h.max(1.0)).floor();
     let row = row.clamp(0.0, (size.rows.max(1) - 1) as f32) as i32;
     let line = Line(row - display_offset as i32);
     (Point::new(line, Column(col)), side)
@@ -105,6 +138,17 @@ pub fn draw_session(
     ime_preedit: &str,
     cell_w: f32,
 ) {
+    draw_session_sized(ui, rect, session, ime_preedit, cell_w, FONT_SIZE);
+}
+
+pub fn draw_session_sized(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    session: &Session,
+    ime_preedit: &str,
+    cell_w: f32,
+    font_size: f32,
+) {
     draw_term(
         ui,
         rect,
@@ -113,6 +157,7 @@ pub fn draw_session(
         session.history_size(),
         ime_preedit,
         cell_w,
+        font_size,
     );
 }
 
@@ -124,6 +169,17 @@ pub fn draw_view(
     ime_preedit: &str,
     cell_w: f32,
 ) {
+    draw_view_sized(ui, rect, view, ime_preedit, cell_w, FONT_SIZE);
+}
+
+pub fn draw_view_sized(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    view: &ViewSession,
+    ime_preedit: &str,
+    cell_w: f32,
+    font_size: f32,
+) {
     draw_term(
         ui,
         rect,
@@ -132,6 +188,7 @@ pub fn draw_view(
         view.history_size(),
         ime_preedit,
         cell_w,
+        font_size,
     );
 }
 
@@ -143,7 +200,9 @@ fn draw_term<T>(
     history_size: usize,
     ime_preedit: &str,
     cell_w: f32,
+    font_size: f32,
 ) {
+    let cell_h = cell_height_for(font_size);
     let painter = ui.painter_at(rect);
     let background = named_color(NamedColor::Background);
     painter.rect_filled(rect, 0.0, background);
@@ -154,7 +213,7 @@ fn draw_term<T>(
         .selection
         .as_ref()
         .and_then(|selection| selection.to_range(term));
-    let font = terminal_font();
+    let font = terminal_font_size(font_size);
     for row in 0..size.rows as usize {
         for col in 0..size.columns as usize {
             let line = Line(row as i32 - offset);
@@ -164,7 +223,7 @@ fn draw_term<T>(
             }
             let pos = egui::pos2(
                 rect.min.x + col as f32 * cell_w,
-                rect.min.y + row as f32 * CELL_HEIGHT,
+                rect.min.y + row as f32 * cell_h,
             );
             let mut fg = color32(cell.fg);
             let mut bg = color32(cell.bg);
@@ -188,7 +247,7 @@ fn draw_term<T>(
                     cell_w
                 };
                 painter.rect_filled(
-                    egui::Rect::from_min_size(pos, egui::vec2(width, CELL_HEIGHT)),
+                    egui::Rect::from_min_size(pos, egui::vec2(width, cell_h)),
                     0.0,
                     bg,
                 );
@@ -211,9 +270,9 @@ fn draw_term<T>(
     let cursor_visible = offset == 0;
     let cursor_pos = egui::pos2(
         rect.min.x + cursor.column.0 as f32 * cell_w,
-        rect.min.y + (cursor.line.0 + offset) as f32 * CELL_HEIGHT,
+        rect.min.y + (cursor.line.0 + offset) as f32 * cell_h,
     );
-    let cursor_rect = egui::Rect::from_min_size(cursor_pos, egui::vec2(cell_w, CELL_HEIGHT));
+    let cursor_rect = egui::Rect::from_min_size(cursor_pos, egui::vec2(cell_w, cell_h));
     if cursor_visible {
         painter.rect_stroke(
             cursor_rect,
@@ -236,10 +295,8 @@ fn draw_term<T>(
     if !ime_preedit.is_empty() && cursor_visible {
         let galley =
             painter.layout_no_wrap(ime_preedit.to_string(), font.clone(), egui::Color32::WHITE);
-        let bg_rect = egui::Rect::from_min_size(
-            cursor_pos,
-            egui::vec2(galley.size().x.max(cell_w), CELL_HEIGHT),
-        );
+        let bg_rect =
+            egui::Rect::from_min_size(cursor_pos, egui::vec2(galley.size().x.max(cell_w), cell_h));
         painter.rect_filled(bg_rect, 0.0, egui::Color32::from_rgb(0x33, 0x3a, 0x5e));
         painter.text(
             cursor_pos,

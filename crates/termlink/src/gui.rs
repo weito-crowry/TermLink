@@ -23,7 +23,8 @@ use termlink_terminal::{
     encode_key, Point, SelectionType, Session, Side, TermMode, TerminalSize, ViewSession,
 };
 
-use termlink_core::{search_history, DataStore, HistoryRecord, RecordingFilter};
+use termlink_core::settings::{load_settings, save_settings};
+use termlink_core::{search_history, AppSettings, DataStore, HistoryRecord, RecordingFilter};
 
 use termlink_proxy::registration::{check, register, unregister, RegistrationOptions};
 
@@ -320,10 +321,21 @@ impl Tab {
         }
     }
 
-    fn draw(&self, ui: &egui::Ui, rect: egui::Rect, ime_preedit: &str, cell_w: f32) {
+    fn draw_sized(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        ime_preedit: &str,
+        cell_w: f32,
+        font_size: f32,
+    ) {
         match &self.backend {
-            Backend::Local(session) => widget::draw_session(ui, rect, session, ime_preedit, cell_w),
-            Backend::Remote(view) => widget::draw_view(ui, rect, view, ime_preedit, cell_w),
+            Backend::Local(session) => {
+                widget::draw_session_sized(ui, rect, session, ime_preedit, cell_w, font_size)
+            }
+            Backend::Remote(view) => {
+                widget::draw_view_sized(ui, rect, view, ime_preedit, cell_w, font_size)
+            }
         }
     }
 }
@@ -375,11 +387,14 @@ struct App {
     first_frame_ms: Option<f64>,
     selftest: Option<SelfTest>,
     next_project_number: usize,
-    /// Right-click behaviour (M3 proposal, final specification
-    /// pending real-device confirmation): when enabled, right
-    /// click pastes, or copies when text is selected. Persisted
-    /// settings arrive in M7; this is in-memory for now.
-    right_click_paste: bool,
+    /// Persisted application settings (M7). Numeric defaults are
+    /// provisional and stay unfinalised until the user decides.
+    settings: AppSettings,
+    settings_open: bool,
+    settings_message: Option<String>,
+    settings_selftest_ok: bool,
+    selection_restored: bool,
+    last_saved_selection: (String, String, usize),
     /// Multi-line paste waiting for confirmation: (text, lines).
     pending_paste: Option<(String, usize)>,
     show_about: bool,
@@ -442,7 +457,12 @@ impl App {
             first_frame_ms: None,
             selftest: selftest.map(SelfTest::new),
             next_project_number: 1,
-            right_click_paste: true,
+            settings: AppSettings::default(),
+            settings_open: false,
+            settings_message: None,
+            settings_selftest_ok: false,
+            selection_restored: false,
+            last_saved_selection: (String::new(), String::new(), 0),
             pending_paste: None,
             show_about: false,
             search_open: false,
@@ -481,6 +501,35 @@ impl App {
             hook_status: None,
             hook_message: None,
         };
+        // M7 settings: load (broken files fall back to defaults
+        // with a notice), restore hidden tabs, apply the theme,
+        // and run one retention pass in the background.
+        if let Some(dir) = app.data_dir.clone() {
+            let (settings, error) = load_settings(&dir);
+            app.settings = settings;
+            if let Some(error) = error {
+                app.notice = Some(error);
+            }
+            app.hidden_tab_ids = app.settings.hidden_tab_ids.iter().cloned().collect();
+            if app.selftest.is_some() {
+                // Selftest round-trip: save a changed value and
+                // read it back from the same data directory.
+                let probe = AppSettings {
+                    history_limit: 12_345,
+                    ..app.settings.clone()
+                };
+                app.settings_selftest_ok = save_settings(&dir, &probe).is_ok()
+                    && load_settings(&dir).0.history_limit == 12_345;
+                let _ = save_settings(&dir, &app.settings);
+            } else {
+                let settings = app.settings.clone();
+                std::thread::spawn(move || {
+                    let store = DataStore::new(dir, "gui");
+                    let _ = store.apply_log_retention(&settings, std::time::SystemTime::now());
+                });
+            }
+        }
+        app.apply_theme();
         if app.selftest.is_some() {
             app.core_status = "Core 未接続（selftest）".into();
             app.add_project_local();
@@ -501,6 +550,87 @@ impl App {
             });
         }
         app
+    }
+
+    fn apply_theme(&self) {
+        if self.settings.theme == "light" {
+            self.ctx.set_visuals(egui::Visuals::light());
+        } else {
+            self.ctx.set_visuals(egui::Visuals::dark());
+        }
+    }
+
+    /// Persist settings (GUI is the single writer). Failures are
+    /// surfaced as a notice instead of blocking the GUI.
+    fn persist_settings(&mut self) {
+        self.settings = self.settings.clone().sanitized();
+        self.settings.hidden_tab_ids = self.hidden_tab_ids.iter().cloned().collect();
+        if let Some(dir) = &self.data_dir {
+            if let Err(error) = save_settings(dir, &self.settings) {
+                self.notice = Some(format!("設定を保存できませんでした: {error}"));
+            }
+        }
+    }
+
+    /// Record the current project/tab selection into settings
+    /// when it changed (M7 selection persistence).
+    fn persist_selection_if_changed(&mut self) {
+        if self.selftest.is_some() {
+            return;
+        }
+        let project_id = self
+            .projects
+            .get(self.active_project)
+            .map(|project| project.project_id.clone())
+            .unwrap_or_default();
+        let tab_id = self
+            .projects
+            .get(self.active_project)
+            .and_then(|project| project.tabs.get(project.active_tab))
+            .map(|tab| tab.tab_id.clone())
+            .unwrap_or_default();
+        let key = (
+            project_id.clone(),
+            tab_id.clone(),
+            self.hidden_tab_ids.len(),
+        );
+        if key != self.last_saved_selection && (!project_id.is_empty() || !tab_id.is_empty()) {
+            self.last_saved_selection = key;
+            self.settings.active_project_id = project_id;
+            self.settings.active_tab_id = tab_id;
+            self.persist_settings();
+        }
+    }
+
+    /// Restore the saved project/tab selection once the tabs
+    /// exist (Core list and tab state may arrive in any order).
+    fn restore_selection(&mut self) {
+        if self.selection_restored {
+            return;
+        }
+        let project_id = self.settings.active_project_id.clone();
+        let tab_id = self.settings.active_tab_id.clone();
+        if project_id.is_empty() && tab_id.is_empty() {
+            self.selection_restored = true;
+            return;
+        }
+        if let Some(project_index) = self
+            .projects
+            .iter()
+            .position(|project| project.project_id == project_id)
+        {
+            self.active_project = project_index;
+            if let Some(tab_index) = self.projects[project_index]
+                .tabs
+                .iter()
+                .position(|tab| tab.tab_id == tab_id)
+            {
+                self.projects[project_index].active_tab = tab_index;
+                self.selection_restored = true;
+            } else if tab_id.is_empty() {
+                self.selection_restored = true;
+            }
+        }
     }
 
     fn spawn_local_tab(&mut self, cwd: Option<PathBuf>, project_id: &str) -> Option<Tab> {
@@ -825,6 +955,7 @@ impl App {
         for session_id in snapshot_requests {
             self.request_snapshot(&session_id);
         }
+        self.restore_selection();
         // First run with no live human session: open one tab in
         // the initial project. Reconnects with live sessions
         // restore instead of creating duplicates.
@@ -1079,6 +1210,10 @@ impl App {
                 self.history_corrupt = corrupt_lines;
             }
             CoreEvent::TabState { jsonl } => self.apply_tab_state(&jsonl),
+            CoreEvent::Retention { message } => {
+                self.settings_message = Some(message.clone());
+                self.notice = Some(message);
+            }
             CoreEvent::CreateFailed { request_id, error } => {
                 self.spawn_error = Some(error);
                 if let Some(pending) = self.pending_creates.remove(&request_id) {
@@ -1255,6 +1390,7 @@ impl App {
             }
         }
         self.tab_state_loaded = true;
+        self.restore_selection();
     }
 
     fn open_history(&mut self) {
@@ -1573,7 +1709,7 @@ impl App {
         for event in events {
             match event {
                 egui::Event::Text(text) => {
-                    if self.search_open || self.history_open {
+                    if self.search_open || self.history_open || self.settings_open {
                         continue;
                     }
                     if self.active_tab_is_codex() && !self.active_tab_human_lease() {
@@ -1734,6 +1870,7 @@ enum MenuAction {
     ScrollBottom,
     About,
     HookRegistration,
+    Settings,
 }
 
 impl App {
@@ -1763,8 +1900,10 @@ impl App {
             }
             MenuAction::History => self.open_history(),
             MenuAction::ToggleRightClickPaste => {
-                self.right_click_paste = !self.right_click_paste;
+                self.settings.right_click_paste = !self.settings.right_click_paste;
+                self.persist_settings();
             }
+            MenuAction::Settings => self.open_settings(),
             MenuAction::NextTab => self.cycle_tab(true),
             MenuAction::PrevTab => self.cycle_tab(false),
             MenuAction::NextProject => self.cycle_project(true),
@@ -1791,7 +1930,7 @@ impl App {
             .and_then(|project| project.tabs.get(project.active_tab))
             .map(|tab| tab.has_selection())
             .unwrap_or(false);
-        let right_click_paste = self.right_click_paste;
+        let right_click_paste = self.settings.right_click_paste;
         let mut action: Option<MenuAction> = None;
         egui::Panel::top("menu_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1809,9 +1948,10 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
-                    // Settings screen is M7; shown disabled so the
-                    // menu shape is stable.
-                    ui.add_enabled(false, egui::Button::new("設定（M7）"));
+                    if ui.button("設定").clicked() {
+                        action = Some(MenuAction::Settings);
+                        ui.close();
+                    }
                     ui.separator();
                     if ui.button("終了").clicked() {
                         action = Some(MenuAction::Quit);
@@ -2065,7 +2205,11 @@ impl App {
             });
         }
         if interrupt {
-            self.pending_interrupt = Some(session_id);
+            if self.settings.interrupt_confirm {
+                self.pending_interrupt = Some(session_id);
+            } else if let Some(core) = &self.core {
+                let _ = core.commands.send(CoreCommand::Interrupt { session_id });
+            }
         }
         if let Some(command) = action {
             if let Some(core) = &self.core {
@@ -2435,6 +2579,273 @@ impl App {
         }
     }
 
+    fn open_settings(&mut self) {
+        self.settings_open = true;
+        // Refresh the recording filter view from disk/Core.
+        if let Some(dir) = &self.data_dir {
+            let filter = DataStore::new(dir.clone(), "gui").load_recording_filter();
+            self.history_filter_projects = filter.excluded_projects.join(", ");
+            self.history_filter_substrings = filter.excluded_substrings.join(", ");
+            self.history_filter = filter;
+        }
+    }
+
+    /// Settings screen (M7). Every numeric default is provisional
+    /// and labelled as such; changes save immediately and apply
+    /// where the running process can (font, theme, right click,
+    /// interrupt confirmation). Core-side values (lease TTL,
+    /// aggregation, retention, residency) are re-read by Core
+    /// from the settings file.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let before = self.settings.clone();
+        let mut open = true;
+        let mut save_filter = false;
+        let mut apply_retention = false;
+        let mut open_log_dir = false;
+        let mut reset_defaults = false;
+        let data_dir_text = self
+            .data_dir
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().to_string())
+            .unwrap_or_else(|| "（未設定）".into());
+        let chunk_bytes = self
+            .data_dir
+            .as_ref()
+            .map(|dir| {
+                DataStore::new(dir.clone(), "gui")
+                    .chunk_total_bytes()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        egui::Window::new("設定")
+            .open(&mut open)
+            .default_width(560.0)
+            .default_height(620.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.weak(
+                        "数値の既定値は推奨案の仮置きで、未確定です。変更はすぐに保存されます。",
+                    );
+                    ui.separator();
+                    ui.heading("表示");
+                    let mut font = self.settings.font_size();
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut font, 8.0..=32.0)
+                                .text("フォントサイズ")
+                                .step_by(0.5),
+                        )
+                        .changed()
+                    {
+                        self.settings.font_size_tenths = (font * 10.0).round() as i64;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("テーマ:");
+                        if ui
+                            .selectable_label(self.settings.theme == "dark", "ダーク")
+                            .clicked()
+                        {
+                            self.settings.theme = "dark".into();
+                        }
+                        if ui
+                            .selectable_label(self.settings.theme == "light", "ライト")
+                            .clicked()
+                        {
+                            self.settings.theme = "light".into();
+                        }
+                    });
+                    ui.checkbox(
+                        &mut self.settings.right_click_paste,
+                        "右クリックで貼り付け（選択中はコピー）",
+                    );
+                    ui.separator();
+                    ui.heading("記録・ログ");
+                    ui.checkbox(
+                        &mut self.history_filter.paused,
+                        "記録を停止する（履歴・観測を記録しない）",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("除外プロジェクト（カンマ区切り）:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.history_filter_projects)
+                                .desired_width(240.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("除外文字列（カンマ区切り）:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.history_filter_substrings)
+                                .desired_width(240.0),
+                        );
+                    });
+                    if ui.button("記録除外を保存").clicked() {
+                        save_filter = true;
+                    }
+                    ui.weak(
+                        "秘密値の自動マスキングは行いません。記録除外・停止と保存上限・保持期間で守ります。",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("履歴保持件数（仮置き 20,000）:");
+                        ui.add(egui::DragValue::new(&mut self.settings.history_limit).range(0..=1_000_000));
+                    });
+                    ui.checkbox(
+                        &mut self.settings.output_body_enabled,
+                        "出力本文を保存する（既定オフ。本文は一時表示データとして清掃されます）",
+                    );
+                    let mut per_run_mib =
+                        self.settings.output_body_per_run_bytes as f64 / (1024.0 * 1024.0);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut per_run_mib)
+                                .range(0.0..=1024.0)
+                                .speed(0.1)
+                                .prefix("1実行の本文上限 MiB（仮置き 1）: "),
+                        )
+                        .changed()
+                    {
+                        self.settings.output_body_per_run_bytes =
+                            (per_run_mib * 1024.0 * 1024.0).round() as i64;
+                    }
+                    let mut total_mib =
+                        self.settings.output_body_total_bytes as f64 / (1024.0 * 1024.0);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut total_mib)
+                                .range(0.0..=65536.0)
+                                .speed(1.0)
+                                .prefix("本文全体の上限 MiB（仮置き 256）: "),
+                        )
+                        .changed()
+                    {
+                        self.settings.output_body_total_bytes =
+                            (total_mib * 1024.0 * 1024.0).round() as i64;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("保持期間 日（仮置き 30）:");
+                        ui.add(egui::DragValue::new(&mut self.settings.retention_days).range(0..=3650));
+                    });
+                    ui.label(format!("ログ場所: {data_dir_text}"));
+                    ui.label(format!(
+                        "チャンク使用量: {:.1} MiB",
+                        chunk_bytes as f64 / (1024.0 * 1024.0)
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("今すぐ清掃").clicked() {
+                            apply_retention = true;
+                        }
+                        if ui.button("ログフォルダを開く").clicked() {
+                            open_log_dir = true;
+                        }
+                    });
+                    ui.separator();
+                    ui.heading("Core・タブ");
+                    ui.checkbox(
+                        &mut self.settings.core_resident,
+                        "Coreを常時常駐させる（既定オフ: 必要時起動、無セッションで終了）",
+                    );
+                    ui.checkbox(
+                        &mut self.settings.keep_finished_codex_tabs,
+                        "終了したCodexタブを表示し続ける",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("短命判定 ms（仮置き 5,000）:");
+                        ui.add(egui::DragValue::new(&mut self.settings.short_lived_ms).range(0..=3_600_000));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("終了済みタブ表示上限（仮置き 20）:");
+                        ui.add(egui::DragValue::new(&mut self.settings.max_finished_tabs).range(0..=1000));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("タブ内セッション上限（仮置き 50）:");
+                        ui.add(egui::DragValue::new(&mut self.settings.max_sessions_per_tab).range(1..=10_000));
+                    });
+                    ui.separator();
+                    ui.heading("操作権・中断");
+                    ui.horizontal(|ui| {
+                        ui.label("操作権リースTTL 秒（仮置き 120）:");
+                        ui.add(egui::DragValue::new(&mut self.settings.lease_ttl_secs).range(5..=86_400));
+                    });
+                    ui.checkbox(
+                        &mut self.settings.interrupt_confirm,
+                        "中断前に確認ダイアログを出す（仮置き）",
+                    );
+                    ui.separator();
+                    ui.heading("配置");
+                    ui.horizontal(|ui| {
+                        ui.label("exe配置先（仮置き）:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.exe_install_dir)
+                                .desired_width(320.0),
+                        );
+                    });
+                    ui.weak("配置先の変更は表示と今後の配布（M8）用で、現在のexeは移動しません。");
+                    ui.separator();
+                    if ui.button("既定値に戻す（選択状態は保持）").clicked() {
+                        reset_defaults = true;
+                    }
+                    if let Some(message) = &self.settings_message {
+                        ui.label(message.clone());
+                    }
+                });
+            });
+        self.settings_open = open;
+        if reset_defaults {
+            let selection = (
+                self.settings.active_project_id.clone(),
+                self.settings.active_tab_id.clone(),
+                self.settings.hidden_tab_ids.clone(),
+            );
+            self.settings = AppSettings::default();
+            self.settings.active_project_id = selection.0;
+            self.settings.active_tab_id = selection.1;
+            self.settings.hidden_tab_ids = selection.2;
+        }
+        if self.settings != before {
+            self.apply_theme();
+            self.persist_settings();
+            if self.core_connected {
+                if let Some(core) = &self.core {
+                    let _ = core.commands.send(CoreCommand::RefreshList);
+                }
+            }
+        }
+        if save_filter {
+            self.history_save_filter();
+            self.settings_message = Some("記録除外を保存しました".into());
+        }
+        if apply_retention {
+            if self.core_connected {
+                if let Some(core) = &self.core {
+                    let _ = core.commands.send(CoreCommand::ApplyRetention);
+                }
+                self.settings_message = Some("清掃を実行中です".into());
+            } else if let Some(dir) = &self.data_dir {
+                let store = DataStore::new(dir.clone(), "gui");
+                match store.apply_log_retention(&self.settings, std::time::SystemTime::now()) {
+                    Ok(report) => {
+                        self.settings_message = Some(format!(
+                            "清掃完了: チャンク {} 件、観測 {} 件、履歴 {} 件を削除しました",
+                            report.chunks_removed,
+                            report.observations_removed,
+                            report.history_pruned
+                        ));
+                    }
+                    Err(error) => {
+                        self.settings_message = Some(format!("清掃に失敗しました: {error}"));
+                    }
+                }
+            }
+        }
+        if open_log_dir {
+            if let Some(dir) = &self.data_dir {
+                let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+            }
+        }
+    }
+
     /// History list (M4): unified manual/Codex entries with
     /// search, source filter, pin, delete, explicit re-run to a
     /// chosen human tab, and recording-exclusion controls.
@@ -2619,6 +3030,7 @@ impl App {
         response: &egui::Response,
         rect: egui::Rect,
         cell_w: f32,
+        cell_h: f32,
     ) {
         if self.selftest.is_some() {
             return;
@@ -2634,28 +3046,28 @@ impl App {
         let pointer = response.interact_pointer_pos();
         if response.triple_clicked() {
             if let Some(pos) = pointer {
-                let (point, side) = widget::cell_at(pos, rect, cell_w, size, offset);
+                let (point, side) = widget::cell_at_height(pos, rect, cell_w, cell_h, size, offset);
                 if let Some(session) = self.active_tab_mut() {
                     session.start_selection(point, side, SelectionType::Lines);
                 }
             }
         } else if response.double_clicked() {
             if let Some(pos) = pointer {
-                let (point, side) = widget::cell_at(pos, rect, cell_w, size, offset);
+                let (point, side) = widget::cell_at_height(pos, rect, cell_w, cell_h, size, offset);
                 if let Some(session) = self.active_tab_mut() {
                     session.start_selection(point, side, SelectionType::Semantic);
                 }
             }
         } else if response.drag_started_by(egui::PointerButton::Primary) {
             if let Some(pos) = pointer {
-                let (point, side) = widget::cell_at(pos, rect, cell_w, size, offset);
+                let (point, side) = widget::cell_at_height(pos, rect, cell_w, cell_h, size, offset);
                 if let Some(session) = self.active_tab_mut() {
                     session.start_selection(point, side, SelectionType::Simple);
                 }
             }
         } else if response.dragged_by(egui::PointerButton::Primary) {
             if let Some(pos) = pointer {
-                let (point, side) = widget::cell_at(pos, rect, cell_w, size, offset);
+                let (point, side) = widget::cell_at_height(pos, rect, cell_w, cell_h, size, offset);
                 if let Some(session) = self.active_tab_mut() {
                     session.update_selection(point, side);
                 }
@@ -2671,7 +3083,7 @@ impl App {
                 session.clear_selection();
             }
         }
-        if response.clicked_by(egui::PointerButton::Secondary) && self.right_click_paste {
+        if response.clicked_by(egui::PointerButton::Secondary) && self.settings.right_click_paste {
             let has_selection = self
                 .active_tab_mut()
                 .map(|session| session.has_selection())
@@ -2690,9 +3102,9 @@ impl App {
             let delta = ctx.input(|input| input.smooth_scroll_delta.y);
             if delta != 0.0 {
                 self.wheel_remainder += delta;
-                let lines = (self.wheel_remainder / widget::CELL_HEIGHT).trunc();
+                let lines = (self.wheel_remainder / cell_h).trunc();
                 if lines != 0.0 {
-                    self.wheel_remainder -= lines * widget::CELL_HEIGHT;
+                    self.wheel_remainder -= lines * cell_h;
                     if let Some(session) = self.active_tab_mut() {
                         session.scroll_lines(lines as i32);
                     }
@@ -2810,8 +3222,10 @@ impl eframe::App for App {
         let status_height = 24.0;
         let mut avail = ui.available_size();
         avail.y = (avail.y - status_height).max(0.0);
-        let cell_w = widget::cell_width(ui);
-        let size = widget::cells_for_size(avail, cell_w);
+        let font_size = self.settings.font_size();
+        let cell_w = widget::cell_width_size(ui, font_size);
+        let cell_h = widget::cell_height_for(font_size);
+        let size = widget::cells_for_size_height(avail, cell_w, cell_h);
         if self.selftest.is_none() {
             for project in &mut self.projects {
                 for tab in &mut project.tabs {
@@ -2824,16 +3238,16 @@ impl eframe::App for App {
             ui.ctx()
                 .memory_mut(|memory| memory.request_focus(response.id));
         }
-        self.terminal_mouse(&ctx, &response, rect, cell_w);
+        self.terminal_mouse(&ctx, &response, rect, cell_w, cell_h);
         let project = &self.projects[self.active_project];
         if let Some(tab) = project.tabs.get(project.active_tab) {
-            tab.draw(ui, rect, &self.ime_preedit, cell_w);
+            tab.draw_sized(ui, rect, &self.ime_preedit, cell_w, font_size);
         } else {
             ui.painter_at(rect).text(
                 rect.min,
                 egui::Align2::LEFT_TOP,
                 "タブがありません。+ で新しいタブを開きます。",
-                widget::terminal_font(),
+                widget::terminal_font_size(font_size),
                 egui::Color32::WHITE,
             );
         }
@@ -2865,13 +3279,17 @@ impl eframe::App for App {
                 ui.label(notice.clone());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_enabled(false, egui::Button::new("設定（M7）"));
+                if ui.button("設定").clicked() {
+                    self.open_settings();
+                }
                 if ui.button("履歴").clicked() {
                     self.open_history();
                 }
             });
         });
         self.dialogs(&ctx);
+        self.settings_window(&ctx);
+        self.persist_selection_if_changed();
     }
 }
 
@@ -3250,6 +3668,7 @@ impl App {
                 "first_frame_ms",
                 format!("{:.0}", self.first_frame_ms.unwrap_or(0.0)),
             );
+            st.record("settings_roundtrip", self.settings_selftest_ok);
             st.record(
                 "font_loaded",
                 self.font_loaded.clone().unwrap_or_else(|| "none".into()),

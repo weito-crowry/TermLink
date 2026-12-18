@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use termlink_core::json::{base64_decode, base64_encode, encode_object, JsonObject, JsonValue};
-use termlink_core::{search_history, DataStore, HistoryRecord};
+use termlink_core::settings::settings_path;
+use termlink_core::{load_settings, search_history, AppSettings, DataStore, HistoryRecord};
 use termlink_terminal::{Session, SessionConfig, TerminalSize};
 
 use crate::job::JobGuard;
@@ -306,6 +307,44 @@ fn make_token(seed: u64) -> String {
     out
 }
 
+/// Load settings when a settings file actually exists; tests and
+/// first runs without a file keep the caller-provided options.
+fn file_settings(data_dir: &Option<PathBuf>) -> Option<AppSettings> {
+    let dir = data_dir.as_ref()?;
+    if settings_path(dir).exists() {
+        Some(load_settings(dir).0)
+    } else {
+        None
+    }
+}
+
+fn tab_config_from(settings: &AppSettings) -> TabConfig {
+    TabConfig {
+        short_lived_ms: settings.short_lived_ms,
+        max_finished_tabs: settings.effective_max_finished_tabs(),
+        max_sessions_per_tab: settings.max_sessions_per_tab.max(1) as usize,
+    }
+}
+
+/// Periodic log retention (M7): run once at Core start, then
+/// hourly, reloading settings each pass so GUI changes apply
+/// without a Core restart. Failures are ignored; recording and
+/// relay never depend on cleanup succeeding.
+fn spawn_retention_thread(state: SharedState, data_dir: Option<PathBuf>) {
+    let Some(dir) = data_dir else { return };
+    std::thread::spawn(move || loop {
+        let settings = load_settings(&dir).0;
+        let store = DataStore::new(dir.clone(), "core");
+        let _ = store.apply_log_retention(&settings, std::time::SystemTime::now());
+        for _ in 0..3600 {
+            if state.lock().unwrap().shutdown {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
 /// Run Core until idle exit or GUI shutdown.
 pub fn run_core(options: &CoreOptions) -> io::Result<CoreOutcome> {
     let Some(_instance) = pipe::acquire_instance(&options.pipe_name)? else {
@@ -324,10 +363,16 @@ pub fn run_core(options: &CoreOptions) -> io::Result<CoreOutcome> {
         sandbox_detected: listener.sandbox_detected,
         sandbox_account: listener.sandbox_account.clone(),
         data_dir: options.data_dir.clone(),
-        lease_ttl: options.lease_ttl,
+        lease_ttl: file_settings(&options.data_dir)
+            .map(|settings| settings.lease_ttl())
+            .unwrap_or(options.lease_ttl),
     }));
+    spawn_retention_thread(Arc::clone(&state), options.data_dir.clone());
 
-    if !options.idle_exit.is_zero() {
+    let core_resident = file_settings(&options.data_dir)
+        .map(|settings| settings.core_resident)
+        .unwrap_or(false);
+    if !options.idle_exit.is_zero() && !core_resident {
         let idle_state = Arc::clone(&state);
         let pipe_name = options.pipe_name.clone();
         let idle_exit = options.idle_exit;
@@ -574,6 +619,12 @@ fn dispatch(
         }
         "list_sessions" => {
             expire_all_leases(state);
+            let tab_config = {
+                let data_dir = state.lock().unwrap().data_dir.clone();
+                file_settings(&data_dir)
+                    .map(|settings| tab_config_from(&settings))
+                    .unwrap_or_default()
+            };
             let state = state.lock().unwrap();
             let jsonl = state
                 .ledger
@@ -582,7 +633,7 @@ fn dispatch(
                 .map(|record| record.to_line())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let tabs_jsonl = aggregate_tabs(&state.ledger.records, &TabConfig::default())
+            let tabs_jsonl = aggregate_tabs(&state.ledger.records, &tab_config)
                 .iter()
                 .map(|tab| tab.to_line())
                 .collect::<Vec<_>>()
@@ -611,6 +662,7 @@ fn dispatch(
         "get_recording_filter" => get_recording_filter(state),
         "set_recording_filter" => set_recording_filter(state, frame),
         "get_tab_state" => get_tab_state(state),
+        "apply_retention" => apply_retention(state),
         "set_tab_state" => set_tab_state(state, frame),
         "close_session" => close_session(state, frame),
         "subscribe" => subscribe(state, frame, event_tx, connection_id),
@@ -620,6 +672,34 @@ fn dispatch(
         }
         other => Err(format!("unknown method {other}")),
     }
+}
+
+/// Manual retention pass from the settings screen (M7). GUI
+/// role only: proxy connections cannot reach this method.
+fn apply_retention(state: &SharedState) -> Result<EventFrame, String> {
+    let data_dir = state.lock().unwrap().data_dir.clone();
+    let Some(dir) = data_dir else {
+        return Err("data directory is not configured".into());
+    };
+    let settings = load_settings(&dir).0;
+    let store = DataStore::new(dir, "core");
+    let report = store
+        .apply_log_retention(&settings, std::time::SystemTime::now())
+        .map_err(|error| error.to_string())?;
+    Ok(vec![
+        (
+            "chunks_removed".into(),
+            int_value(report.chunks_removed as i64),
+        ),
+        (
+            "observations_removed".into(),
+            int_value(report.observations_removed as i64),
+        ),
+        (
+            "history_pruned".into(),
+            int_value(report.history_pruned as i64),
+        ),
+    ])
 }
 
 fn next_session_id(state: &mut CoreState, kind: SessionKind) -> String {

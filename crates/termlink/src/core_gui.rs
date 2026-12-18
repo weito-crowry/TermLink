@@ -80,6 +80,10 @@ pub enum CoreEvent {
     TabState {
         jsonl: String,
     },
+    /// Manual retention pass result (M7 settings screen).
+    Retention {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +153,7 @@ pub enum CoreCommand {
     SetTabState {
         jsonl: String,
     },
+    ApplyRetention,
 }
 
 #[derive(Debug, Clone)]
@@ -577,6 +582,19 @@ fn serve(control: &mut CoreClient, command: CoreCommand, send: &dyn Fn(CoreEvent
         CoreCommand::SetTabState { jsonl } => control
             .request("set_tab_state", &[("tab_state_jsonl", str_value(jsonl))])
             .is_ok(),
+        CoreCommand::ApplyRetention => match control.request("apply_retention", &[]) {
+            Ok(response) => send(CoreEvent::Retention {
+                message: format!(
+                    "清掃完了: チャンク {} 件、観測 {} 件、履歴 {} 件を削除しました",
+                    field_int(&response, "chunks_removed"),
+                    field_int(&response, "observations_removed"),
+                    field_int(&response, "history_pruned")
+                ),
+            }),
+            Err(error) => send(CoreEvent::Retention {
+                message: format!("清掃に失敗しました: {error}"),
+            }),
+        },
         CoreCommand::RefreshList => match control.request("list_sessions", &[]) {
             Ok(response) => {
                 let (records, tabs) = parse_list(&response);

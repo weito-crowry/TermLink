@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use termlink_core::{load_settings, DataStore};
 use termlink_proxy::hook::{rewrite_command, run_post, run_pre, HookOptions};
 use termlink_proxy::registration::{check, register, unregister, RegistrationOptions};
 use termlink_proxy::runner::{run_proxy, ProxyOptions};
@@ -81,6 +82,13 @@ pub fn run_core_role(args: &[String]) -> i32 {
         if let Ok(idle_ms) = idle_ms.parse::<u64>() {
             options.idle_exit = std::time::Duration::from_millis(idle_ms);
         }
+    } else if let Some(dir) = &options.data_dir {
+        // M7: resident Core setting disables idle exit. The
+        // settings file is re-read by Core itself for lease TTL,
+        // aggregation and retention.
+        if load_settings(dir).0.core_resident {
+            options.idle_exit = std::time::Duration::ZERO;
+        }
     }
     match termlink_host::run_core(&options) {
         Ok(_) => 0,
@@ -104,6 +112,17 @@ pub fn run_proxy_role(args: &[String]) -> i32 {
     options.project_id = args.flag("--project-id").unwrap_or_default();
     options.data_dir = data_dir(&args);
     options.record_body = record_body(&args);
+    // M7 settings: per-run body cap from settings, and the
+    // recording exclusion filter also gates observation/chunk
+    // recording in the proxy (history is filtered again in Core).
+    if let Some(dir) = options.data_dir.clone() {
+        let settings = load_settings(&dir).0;
+        options.per_run_cap_bytes = settings.output_body_per_run_bytes.max(0) as u64;
+        let filter = DataStore::new(dir, "proxy").load_recording_filter();
+        if !filter.should_record(&options.project_id, &options.command) {
+            options.data_dir = None;
+        }
+    }
     if let Some(shell) = args.flag("--shell") {
         options.shell = shell;
     }
