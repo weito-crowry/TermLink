@@ -1,7 +1,100 @@
-# TermLink shell integration for PowerShell 7.
+# TermLink shell integration for PowerShell 7 (M4).
 #
-# Embedded into the executable and loaded for TermLink sessions.
-# M4 implements history capture here: executed command, working
-# directory before execution, multi-line input and shell kind are
-# reported per tab/project so history survives restarts and can be
-# re-run explicitly. Nothing is auto-executed on restore.
+# Loaded only inside TermLink sessions (dot-sourced at spawn);
+# the user's profile is never modified. History capture:
+#
+# - PSReadLine AddToHistoryHandler fires when a command is
+#   accepted, before execution, so the recorded cwd is the
+#   pre-execution directory. Multi-line input arrives as one
+#   string and stays one record. Japanese text is kept as-is.
+# - The prompt wrapper runs after execution and appends one
+#   JSONL record to the per-session inbox file named by
+#   $env:TERMLINK_HISTORY_INBOX. Core (or the GUI in local
+#   fallback) ingests the inbox into the history store; this
+#   script never writes the shared history directly.
+# - Exit code: the handler resets $LASTEXITCODE before
+#   execution so a stale native exit code cannot leak into a
+#   later cmdlet result. At prompt time: a set $LASTEXITCODE
+#   wins, success without one is 0, failure without one is 1
+#   (cmdlet error). This is a heuristic, not an exact capture
+#   for every pipeline shape.
+# - Nothing is auto-executed on restore. Re-running history is
+#   always an explicit GUI action.
+#
+# If the inbox variable is absent the script does nothing, so
+# dot-sourcing it outside TermLink is harmless.
+
+if (-not $env:TERMLINK_HISTORY_INBOX) { return }
+if ($global:TermLinkHistoryInstalled) { return }
+$global:TermLinkHistoryInstalled = $true
+$global:TermLinkPendingHistory = $null
+
+try {
+    Set-PSReadLineOption -AddToHistoryHandler {
+        param($line)
+        try {
+            if (-not [string]::IsNullOrWhiteSpace($line)) {
+                $global:TermLinkPendingHistory = @{
+                    command    = [string]$line
+                    cwd_before = (Get-Location).Path
+                    ts         = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                }
+                $global:LASTEXITCODE = $null
+            }
+        } catch {
+            # History capture must never break the shell.
+        }
+        return $true
+    }
+} catch {
+    # PSReadLine unavailable: capture disabled, shell keeps working.
+    return
+}
+
+$global:TermLinkOriginalPrompt = $function:prompt
+function global:prompt {
+    $succeeded = $?
+    $nativeExit = $global:LASTEXITCODE
+    try {
+        $pending = $global:TermLinkPendingHistory
+        if ($null -ne $pending -and $env:TERMLINK_HISTORY_INBOX) {
+            $global:TermLinkPendingHistory = $null
+            $exitCode = if ($null -ne $nativeExit) {
+                [int]$nativeExit
+            } elseif ($succeeded) {
+                0
+            } else {
+                1
+            }
+            $record = [ordered]@{
+                kind       = 'history'
+                id         = [guid]::NewGuid().ToString('N')
+                ts         = [int64]$pending.ts
+                project_id = [string]$env:TERMLINK_PROJECT_ID
+                tab_id     = [string]$env:TERMLINK_SESSION_ID
+                shell      = 'pwsh'
+                cwd_before = [string]$pending.cwd_before
+                command    = [string]$pending.command
+                exit_code  = $exitCode
+                source     = 'manual'
+                pinned     = $false
+            }
+            $line = $record | ConvertTo-Json -Compress
+            $dir = Split-Path -Parent $env:TERMLINK_HISTORY_INBOX
+            if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+                [void](New-Item -ItemType Directory -Path $dir -Force)
+            }
+            [IO.File]::AppendAllText(
+                $env:TERMLINK_HISTORY_INBOX,
+                $line + "`n",
+                [Text.UTF8Encoding]::new($false))
+        }
+    } catch {
+        # Never let history capture break the prompt.
+    }
+    if ($global:TermLinkOriginalPrompt) {
+        & $global:TermLinkOriginalPrompt
+    } else {
+        "PS $($executionContext.SessionState.Path.CurrentLocation)> "
+    }
+}

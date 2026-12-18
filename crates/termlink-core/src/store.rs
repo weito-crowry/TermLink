@@ -49,10 +49,14 @@ pub struct HistoryRecord {
     pub exit_code: Option<i32>,
     /// `manual`, `codex`, etc.
     pub source: String,
+    /// Pinned entries sort first in the history UI (M4). Pin
+    /// state changes are separate records; this field is the
+    /// merged view.
+    pub pinned: bool,
 }
 
 impl HistoryRecord {
-    fn to_line(&self) -> String {
+    pub fn to_line(&self) -> String {
         encode_object(&[
             ("kind", JsonValue::Str("history".into())),
             ("id", JsonValue::Str(self.id.clone())),
@@ -70,7 +74,16 @@ impl HistoryRecord {
                 },
             ),
             ("source", JsonValue::Str(self.source.clone())),
+            ("pinned", JsonValue::Bool(self.pinned)),
         ])
+    }
+
+    pub fn from_line(line: &str) -> Option<Self> {
+        let object = decode_object(line).ok()?;
+        if object.get("kind").and_then(|v| v.as_str()) != Some("history") {
+            return None;
+        }
+        Self::from_object(&object)
     }
 
     fn from_object(object: &BTreeMap<String, JsonValue>) -> Option<Self> {
@@ -87,6 +100,7 @@ impl HistoryRecord {
                 _ => None,
             },
             source: object.get("source")?.as_str()?.to_string(),
+            pinned: matches!(object.get("pinned"), Some(JsonValue::Bool(true))),
         })
     }
 }
@@ -292,6 +306,72 @@ impl RecordingFilter {
     }
 }
 
+impl RecordingFilter {
+    pub fn to_line(&self) -> String {
+        encode_object(&[
+            ("kind", JsonValue::Str("recording_filter".into())),
+            ("paused", JsonValue::Bool(self.paused)),
+            (
+                "excluded_projects",
+                JsonValue::Str(self.excluded_projects.join("\n")),
+            ),
+            (
+                "excluded_substrings",
+                JsonValue::Str(self.excluded_substrings.join("\n")),
+            ),
+        ])
+    }
+
+    pub fn from_line(line: &str) -> Option<Self> {
+        let object = decode_object(line).ok()?;
+        let list = |key: &str| -> Vec<String> {
+            object
+                .get(key)
+                .and_then(|value| value.as_str())
+                .map(|text| {
+                    text.lines()
+                        .map(|item| item.trim().to_string())
+                        .filter(|item| !item.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(RecordingFilter {
+            paused: matches!(object.get("paused"), Some(JsonValue::Bool(true))),
+            excluded_projects: list("excluded_projects"),
+            excluded_substrings: list("excluded_substrings"),
+        })
+    }
+}
+
+/// Filter history for the UI: case-insensitive substring match on
+/// command, project and cwd; `source` empty means all sources.
+/// Pinned entries come first, then newest first.
+pub fn search_history<'a>(
+    records: &'a [HistoryRecord],
+    query: &str,
+    source: &str,
+) -> Vec<&'a HistoryRecord> {
+    let needle = query.trim().to_lowercase();
+    let mut hits: Vec<&HistoryRecord> = records
+        .iter()
+        .filter(|record| source.is_empty() || record.source == source)
+        .filter(|record| {
+            needle.is_empty()
+                || record.command.to_lowercase().contains(&needle)
+                || record.project_id.to_lowercase().contains(&needle)
+                || record.cwd_before.to_lowercase().contains(&needle)
+        })
+        .collect();
+    hits.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.ts_ms.cmp(&a.ts_ms))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    hits
+}
+
 /// Result of a merged history read.
 #[derive(Debug, Default)]
 pub struct HistoryRead {
@@ -397,6 +477,36 @@ impl DataStore {
 
     /// Delete a history record by appending a tombstone to this
     /// writer's own segment. Other writers' files are never touched.
+    pub fn recording_filter_path(&self) -> PathBuf {
+        self.root.join("history-filter.json")
+    }
+
+    pub fn load_recording_filter(&self) -> RecordingFilter {
+        std::fs::read_to_string(self.recording_filter_path())
+            .ok()
+            .and_then(|text| RecordingFilter::from_line(text.trim()))
+            .unwrap_or_default()
+    }
+
+    pub fn save_recording_filter(&self, filter: &RecordingFilter) -> io::Result<()> {
+        atomic_write(
+            &self.recording_filter_path(),
+            format!("{}\n", filter.to_line()).as_bytes(),
+        )
+    }
+
+    /// Pin or unpin by appending a pin record to this writer's
+    /// own segment; reads apply the newest pin record per id.
+    pub fn pin_history(&self, record_id: &str, pinned: bool, ts_ms: i64) -> io::Result<()> {
+        let line = encode_object(&[
+            ("kind", JsonValue::Str("pin".into())),
+            ("id", JsonValue::Str(record_id.to_string())),
+            ("pinned", JsonValue::Bool(pinned)),
+            ("ts", JsonValue::Int(ts_ms)),
+        ]);
+        append_line(&self.own_history_segment(), &line)
+    }
+
     pub fn delete_history(&self, record_id: &str) -> io::Result<()> {
         let line = encode_object(&[
             ("kind", JsonValue::Str("tombstone".into())),
@@ -410,6 +520,7 @@ impl DataStore {
     pub fn read_history(&self) -> io::Result<HistoryRead> {
         let mut records: BTreeMap<String, HistoryRecord> = BTreeMap::new();
         let mut tombstones: HashSet<String> = HashSet::new();
+        let mut pins: BTreeMap<String, (i64, bool)> = BTreeMap::new();
         let mut corrupt_lines = 0usize;
         for segment in list_jsonl_files(&self.history_dir())? {
             let file = File::open(&segment)?;
@@ -426,6 +537,17 @@ impl DataStore {
                             }
                             None => corrupt_lines += 1,
                         },
+                        Some("pin") => {
+                            if let Some(id) = object.get("id").and_then(|v| v.as_str()) {
+                                let ts = object.get("ts").and_then(|v| v.as_int()).unwrap_or(0);
+                                let pinned =
+                                    matches!(object.get("pinned"), Some(JsonValue::Bool(true)));
+                                let entry = pins.entry(id.to_string()).or_insert((i64::MIN, false));
+                                if ts >= entry.0 {
+                                    *entry = (ts, pinned);
+                                }
+                            }
+                        }
                         Some("tombstone") => {
                             if let Some(id) = object.get("id").and_then(|v| v.as_str()) {
                                 tombstones.insert(id.to_string());
@@ -440,6 +562,12 @@ impl DataStore {
         let mut merged: Vec<HistoryRecord> = records
             .into_values()
             .filter(|record| !tombstones.contains(&record.id))
+            .map(|mut record| {
+                if let Some((_, pinned)) = pins.get(&record.id) {
+                    record.pinned = *pinned;
+                }
+                record
+            })
             .collect();
         merged.sort_by_key(|record| (record.ts_ms, record.id.clone()));
         Ok(HistoryRead {
@@ -668,6 +796,7 @@ mod tests {
             command: command.into(),
             exit_code: Some(0),
             source: "manual".into(),
+            pinned: false,
         }
     }
 
@@ -827,5 +956,44 @@ mod tests {
         atomic_write(&store.state_path(), b"{\"v\":2}").unwrap();
         assert_eq!(fs::read_to_string(store.state_path()).unwrap(), "{\"v\":2}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pin_and_filter_round_trip() {
+        let (root, store) = temp_store("writer-a");
+        store.append_history(&record("1", 1, "git status")).unwrap();
+        store.append_history(&record("2", 2, "cargo test")).unwrap();
+        store.pin_history("1", true, 10).unwrap();
+        let read = store.read_history().unwrap();
+        assert!(read.records.iter().find(|r| r.id == "1").unwrap().pinned);
+        store.pin_history("1", false, 11).unwrap();
+        let read = store.read_history().unwrap();
+        assert!(!read.records.iter().find(|r| r.id == "1").unwrap().pinned);
+
+        let filter = RecordingFilter {
+            paused: true,
+            excluded_projects: vec!["secret-proj".into()],
+            excluded_substrings: vec!["token".into(), "日本語".into()],
+        };
+        store.save_recording_filter(&filter).unwrap();
+        assert_eq!(store.load_recording_filter(), filter);
+        assert!(!filter.should_record("proj", "git status"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_history_filters_and_sorts_pinned_first() {
+        let mut a = record("1", 1, "git status");
+        a.pinned = true;
+        let b = record("2", 5, "git log");
+        let mut c = record("3", 9, "cargo test");
+        c.source = "codex".into();
+        let records = vec![a, b, c];
+        let hits = search_history(&records, "GIT", "");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, "1");
+        let hits = search_history(&records, "", "codex");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "3");
     }
 }

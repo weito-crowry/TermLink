@@ -163,6 +163,13 @@ mod tests {
             "list_held",
             "held_decide",
             "interrupt",
+            "list_history",
+            "delete_history",
+            "pin_history",
+            "get_recording_filter",
+            "set_recording_filter",
+            "get_tab_state",
+            "set_tab_state",
         ] {
             assert!(!proxy_method_allowed(method), "{method}");
         }

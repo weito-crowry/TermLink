@@ -63,6 +63,10 @@ pub struct SessionConfig {
     pub cwd: Option<PathBuf>,
     /// Extra environment variables for the shell.
     pub env: Vec<(String, String)>,
+    /// Shell integration script dot-sourced at spawn (M4
+    /// history capture). Loaded only inside this session; the
+    /// user's profile is never modified.
+    pub init_script: Option<PathBuf>,
 }
 
 /// A live terminal session. Dropping it kills the shell process so
@@ -101,6 +105,13 @@ impl Session {
 
         let mut cmd = CommandBuilder::new("pwsh.exe");
         cmd.args(["-NoLogo"]);
+        if let Some(init_script) = &config.init_script {
+            // Single-quoted PowerShell path; embedded single
+            // quotes are doubled. -NoExit keeps the interactive
+            // session after dot-sourcing.
+            let escaped = init_script.to_string_lossy().replace('\'', "''");
+            cmd.args(["-NoExit", "-Command", &format!(". '{escaped}'")]);
+        }
         cmd.env("TERM", "xterm-256color");
         if let Some(cwd) = &config.cwd {
             cmd.cwd(cwd);

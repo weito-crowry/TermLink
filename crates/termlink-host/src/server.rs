@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use termlink_core::json::{base64_decode, base64_encode, encode_object, JsonObject, JsonValue};
+use termlink_core::{search_history, DataStore, HistoryRecord};
 use termlink_terminal::{Session, SessionConfig, TerminalSize};
 
 use crate::job::JobGuard;
@@ -98,6 +99,10 @@ struct LiveSession {
     /// Bare shell/REPL command: injected lines become new
     /// commands, so lease acquisition needs explicit confirmation.
     interactive: bool,
+    /// Shell-integration history inbox ingestion cursor (M4):
+    /// bytes already consumed and a trailing partial line.
+    history_offset: u64,
+    history_partial: String,
 }
 
 impl LiveSession {
@@ -114,6 +119,8 @@ impl LiveSession {
             held: Vec::new(),
             next_held_id: 1,
             interactive,
+            history_offset: 0,
+            history_partial: String::new(),
         }
     }
 
@@ -587,6 +594,13 @@ fn dispatch(
         "held_decide" => held_decide(state, frame),
         "codex_stdin" => codex_stdin(state, frame),
         "resize" => resize(state, frame),
+        "list_history" => list_history(state, frame),
+        "delete_history" => delete_history(state, frame),
+        "pin_history" => pin_history(state, frame),
+        "get_recording_filter" => get_recording_filter(state),
+        "set_recording_filter" => set_recording_filter(state, frame),
+        "get_tab_state" => get_tab_state(state),
+        "set_tab_state" => set_tab_state(state, frame),
         "close_session" => close_session(state, frame),
         "subscribe" => subscribe(state, frame, event_tx, connection_id),
         "shutdown" => {
@@ -612,27 +626,87 @@ fn size_from(frame: &JsonObject) -> TerminalSize {
     }
 }
 
+/// Shell integration script, embedded so the single exe is
+/// self-contained; written under the data directory at spawn.
+const PWSH_INIT: &str = include_str!("../../../shell/pwsh-init.ps1");
+
+fn history_store(data_dir: &Option<PathBuf>) -> Option<DataStore> {
+    data_dir
+        .as_ref()
+        .map(|dir| DataStore::new(dir.clone(), "core"))
+}
+
+fn history_inbox_path(data_dir: &PathBuf, session_id: &str) -> PathBuf {
+    let safe: String = session_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    data_dir.join("history-inbox").join(format!("{safe}.jsonl"))
+}
+
+fn write_init_script(data_dir: &PathBuf) -> Option<PathBuf> {
+    let path = data_dir.join("shell").join("pwsh-init.ps1");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    // Rewrite every spawn so an updated exe never runs a stale
+    // script; content is identical between spawns of one build.
+    std::fs::write(&path, PWSH_INIT).ok()?;
+    Some(path)
+}
+
 fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
     let size = size_from(frame);
     let cwd = field_str(frame, "cwd").to_string();
+    let project_id = field_str(frame, "project_id").to_string();
+    let (session_id, data_dir) = {
+        let mut state = state.lock().unwrap();
+        state.touch();
+        (
+            next_session_id(&mut state, SessionKind::Human),
+            state.data_dir.clone(),
+        )
+    };
+    // Shell integration (M4): attribution and the per-session
+    // history inbox travel via environment; the init script is
+    // dot-sourced inside this session only.
+    let mut env = vec![
+        ("TERMLINK_SESSION_ID".to_string(), session_id.clone()),
+        ("TERMLINK_PROJECT_ID".to_string(), project_id.clone()),
+    ];
+    let mut init_script = None;
+    if let Some(dir) = &data_dir {
+        env.push((
+            "TERMLINK_HISTORY_INBOX".to_string(),
+            history_inbox_path(dir, &session_id)
+                .to_string_lossy()
+                .to_string(),
+        ));
+        init_script = write_init_script(dir);
+    }
     let config = SessionConfig {
         cwd: if cwd.is_empty() {
             None
         } else {
             Some(PathBuf::from(&cwd))
         },
-        env: Vec::new(),
+        env,
+        init_script,
     };
     let session = Session::spawn(size, &config, || {}).map_err(|error| error.to_string())?;
     let job = session.child_pid().and_then(JobGuard::contain);
-    let session_id = {
+    {
         let mut state = state.lock().unwrap();
-        state.touch();
-        let session_id = next_session_id(&mut state, SessionKind::Human);
         state.ledger.upsert(SessionRecord {
             session_id: session_id.clone(),
             kind: SessionKind::Human,
-            project_id: field_str(frame, "project_id").to_string(),
+            project_id,
             state: SessionState::Running,
             cwd,
             command: String::new(),
@@ -653,10 +727,181 @@ fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<Event
                 live
             })),
         );
-        session_id
-    };
+    }
     spawn_human_pump(Arc::clone(state), session_id.clone());
     Ok(vec![("session_id".into(), str_value(session_id))])
+}
+
+/// Ingest new shell-integration records from one session's
+/// inbox file into the history store. Core is the single
+/// writer of its history segment; the shell only appends to
+/// its own inbox. Recording exclusion is applied here, so an
+/// excluded command never reaches the shared history.
+fn ingest_history_inbox(state: &SharedState, session_id: &str) {
+    let (data_dir, live) = {
+        let state = state.lock().unwrap();
+        (
+            state.data_dir.clone(),
+            state.sessions.get(session_id).cloned(),
+        )
+    };
+    let (Some(data_dir), Some(live)) = (data_dir, live) else {
+        return;
+    };
+    let path = history_inbox_path(&data_dir, session_id);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let mut live = live.lock().unwrap();
+    if (bytes.len() as u64) < live.history_offset {
+        // Inbox was rotated or removed; start over. Record ids
+        // deduplicate on read, so re-ingestion is harmless.
+        live.history_offset = 0;
+        live.history_partial.clear();
+    }
+    if (bytes.len() as u64) == live.history_offset {
+        return;
+    }
+    let new_text = String::from_utf8_lossy(&bytes[live.history_offset as usize..]).to_string();
+    live.history_offset = bytes.len() as u64;
+    let mut text = std::mem::take(&mut live.history_partial);
+    text.push_str(&new_text);
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    // Last fragment may be a partial line; keep it for next time
+    // unless the file ended with a newline.
+    let partial = if text.ends_with('\n') {
+        lines.pop();
+        String::new()
+    } else {
+        lines.pop().unwrap_or("").to_string()
+    };
+    live.history_partial = partial;
+    drop(live);
+    let Some(store) = history_store(&Some(data_dir)) else {
+        return;
+    };
+    let filter = store.load_recording_filter();
+    for line in lines {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(record) = HistoryRecord::from_line(line) {
+            if filter.should_record(&record.project_id, &record.command) {
+                let _ = store.append_history(&record);
+            }
+        }
+    }
+}
+
+fn list_history(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    // Pick up anything the shells just wrote before answering.
+    let session_ids: Vec<String> = {
+        let state = state.lock().unwrap();
+        state.sessions.keys().cloned().collect()
+    };
+    for session_id in &session_ids {
+        ingest_history_inbox(state, session_id);
+    }
+    let data_dir = state.lock().unwrap().data_dir.clone();
+    let Some(store) = history_store(&data_dir) else {
+        return Ok(vec![
+            ("history_jsonl".into(), str_value("")),
+            ("corrupt_lines".into(), int_value(0)),
+        ]);
+    };
+    let read = store.read_history().map_err(|e| e.to_string())?;
+    let limit = field_int(frame, "limit");
+    let limit = if limit > 0 { limit as usize } else { 500 };
+    let hits = search_history(
+        &read.records,
+        field_str(frame, "query"),
+        field_str(frame, "source"),
+    );
+    let jsonl = hits
+        .into_iter()
+        .take(limit)
+        .map(|record| record.to_line())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(vec![
+        ("history_jsonl".into(), str_value(jsonl)),
+        ("corrupt_lines".into(), int_value(read.corrupt_lines as i64)),
+    ])
+}
+
+fn delete_history(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let data_dir = state.lock().unwrap().data_dir.clone();
+    if let Some(store) = history_store(&data_dir) {
+        store
+            .delete_history(field_str(frame, "record_id"))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(Vec::new())
+}
+
+fn pin_history(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let data_dir = state.lock().unwrap().data_dir.clone();
+    if let Some(store) = history_store(&data_dir) {
+        let pinned = matches!(frame.get("pinned"), Some(JsonValue::Bool(true)));
+        store
+            .pin_history(field_str(frame, "record_id"), pinned, now_ms())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(Vec::new())
+}
+
+fn get_recording_filter(state: &SharedState) -> Result<EventFrame, String> {
+    let data_dir = state.lock().unwrap().data_dir.clone();
+    let filter = history_store(&data_dir)
+        .map(|store| store.load_recording_filter())
+        .unwrap_or_default();
+    Ok(vec![("filter".into(), str_value(filter.to_line()))])
+}
+
+fn set_recording_filter(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let data_dir = state.lock().unwrap().data_dir.clone();
+    if let Some(store) = history_store(&data_dir) {
+        let filter = termlink_core::RecordingFilter::from_line(field_str(frame, "filter"))
+            .ok_or_else(|| "invalid recording filter".to_string())?;
+        store
+            .save_recording_filter(&filter)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(Vec::new())
+}
+
+/// Tab-state persistence (M4): project definitions and hidden
+/// Codex tabs, stored by Core as the single writer. Active
+/// project/tab selection stays GUI-local for now; persisting
+/// selection and other preferences is M7 settings scope.
+fn tab_state_path(data_dir: &PathBuf) -> PathBuf {
+    data_dir.join("core").join("tab-state.jsonl")
+}
+
+fn get_tab_state(state: &SharedState) -> Result<EventFrame, String> {
+    let data_dir = state.lock().unwrap().data_dir.clone();
+    let text = data_dir
+        .as_ref()
+        .and_then(|dir| std::fs::read_to_string(tab_state_path(dir)).ok())
+        .unwrap_or_default();
+    Ok(vec![("tab_state_jsonl".into(), str_value(text))])
+}
+
+fn set_tab_state(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let data_dir = state.lock().unwrap().data_dir.clone();
+    if let Some(dir) = &data_dir {
+        let text = field_str(frame, "tab_state_jsonl");
+        // Validate every line decodes before replacing the file.
+        for line in text.lines() {
+            if !line.trim().is_empty() && termlink_core::json::decode_object(line).is_err() {
+                return Err("invalid tab state line".into());
+            }
+        }
+        termlink_core::store::atomic_write(&tab_state_path(dir), text.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(Vec::new())
 }
 
 fn spawn_human_pump(state: SharedState, session_id: String) {
@@ -713,6 +958,7 @@ fn spawn_human_pump(state: SharedState, session_id: String) {
                 );
             }
         }
+        ingest_history_inbox(&state, &session_id);
         if exited.is_some() {
             return;
         }
@@ -830,10 +1076,37 @@ fn finish_session(state: &SharedState, frame: &JsonObject) -> Result<EventFrame,
     let exit_code = frame.get("exit_code").and_then(|value| value.as_int());
     let mut state = state.lock().unwrap();
     state.touch();
+    let mut codex_history: Option<HistoryRecord> = None;
     if let Some(record) = state.ledger.get_mut(&session_id) {
         record.state = SessionState::Exited;
         record.exit_code = exit_code;
         record.finished_ms = now_ms();
+        // Codex executions join the same history as manual
+        // commands, distinguished by source (M4).
+        if !record.command.is_empty() {
+            codex_history = Some(HistoryRecord {
+                id: if record.execution_id.is_empty() {
+                    record.session_id.clone()
+                } else {
+                    record.execution_id.clone()
+                },
+                ts_ms: record.created_ms,
+                project_id: record.project_id.clone(),
+                tab_id: record.session_id.clone(),
+                shell: "pwsh".into(),
+                cwd_before: record.cwd.clone(),
+                command: record.command.clone(),
+                exit_code: exit_code.map(|code| code as i32),
+                source: "codex".into(),
+                pinned: false,
+            });
+        }
+    }
+    if let (Some(record), Some(store)) = (codex_history, history_store(&state.data_dir)) {
+        let filter = store.load_recording_filter();
+        if filter.should_record(&record.project_id, &record.command) {
+            let _ = store.append_history(&record);
+        }
     }
     state.ledger.save();
     state.broadcast(

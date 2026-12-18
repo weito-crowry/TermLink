@@ -13,8 +13,8 @@ pub mod store;
 
 pub use chunk_queue::{ChunkQueue, ChunkQueueConfig, ChunkQueueStats};
 pub use store::{
-    atomic_write, ChunkRecord, DataStore, HistoryRead, HistoryRecord, ObservationEvent,
-    RecordingFilter,
+    atomic_write, search_history, ChunkRecord, DataStore, HistoryRead, HistoryRecord,
+    ObservationEvent, RecordingFilter,
 };
 
 /// How command output bodies are recorded.

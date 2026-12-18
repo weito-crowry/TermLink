@@ -11,6 +11,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
 use termlink_core::json::{base64_decode, base64_encode, decode_object, JsonValue};
+use termlink_core::{HistoryRecord, RecordingFilter};
 use termlink_host::protocol::{field_int, field_str, int_value, str_value};
 use termlink_host::{CoreClient, Role, SessionRecord, TabGroup};
 
@@ -66,6 +67,16 @@ pub enum CoreEvent {
         request_id: u64,
         error: String,
     },
+    /// History listing plus recording filter (M4).
+    History {
+        records: Vec<HistoryRecord>,
+        filter: RecordingFilter,
+        corrupt_lines: i64,
+    },
+    /// Persisted project definitions and hidden tabs (M4).
+    TabState {
+        jsonl: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +122,30 @@ pub enum CoreCommand {
     RefreshHeld {
         session_id: String,
     },
+    ListHistory {
+        query: String,
+        source: String,
+    },
+    DeleteHistory {
+        record_id: String,
+        query: String,
+        source: String,
+    },
+    PinHistory {
+        record_id: String,
+        pinned: bool,
+        query: String,
+        source: String,
+    },
+    SetRecordingFilter {
+        filter: RecordingFilter,
+        query: String,
+        source: String,
+    },
+    GetTabState,
+    SetTabState {
+        jsonl: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -147,7 +182,12 @@ pub struct CoreLink {
     pub events: Receiver<CoreEvent>,
 }
 
-fn data_dir() -> Option<PathBuf> {
+pub fn data_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("TERMLINK_DATA_DIR") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
     std::env::var("LOCALAPPDATA")
         .ok()
         .filter(|dir| !dir.is_empty())
@@ -284,6 +324,13 @@ pub fn start(on_event: impl Fn() + Send + 'static) -> CoreLink {
                     let (records, tabs) = parse_list(&response);
                     if !send(CoreEvent::Connected { records, tabs }) {
                         return;
+                    }
+                    if let Ok(state) = control.request("get_tab_state", &[]) {
+                        if !send(CoreEvent::TabState {
+                            jsonl: field_str(&state, "tab_state_jsonl").to_string(),
+                        }) {
+                            return;
+                        }
                     }
                 }
                 Err(_) => {
@@ -483,6 +530,50 @@ fn serve(control: &mut CoreClient, command: CoreCommand, send: &dyn Fn(CoreEvent
                 Err(_) => true,
             }
         }
+        CoreCommand::ListHistory { query, source } => fetch_history(control, &query, &source, send),
+        CoreCommand::DeleteHistory {
+            record_id,
+            query,
+            source,
+        } => {
+            let _ = control.request("delete_history", &[("record_id", str_value(record_id))]);
+            fetch_history(control, &query, &source, send)
+        }
+        CoreCommand::PinHistory {
+            record_id,
+            pinned,
+            query,
+            source,
+        } => {
+            let _ = control.request(
+                "pin_history",
+                &[
+                    ("record_id", str_value(record_id)),
+                    ("pinned", JsonValue::Bool(pinned)),
+                ],
+            );
+            fetch_history(control, &query, &source, send)
+        }
+        CoreCommand::SetRecordingFilter {
+            filter,
+            query,
+            source,
+        } => {
+            let _ = control.request(
+                "set_recording_filter",
+                &[("filter", str_value(filter.to_line()))],
+            );
+            fetch_history(control, &query, &source, send)
+        }
+        CoreCommand::GetTabState => match control.request("get_tab_state", &[]) {
+            Ok(response) => send(CoreEvent::TabState {
+                jsonl: field_str(&response, "tab_state_jsonl").to_string(),
+            }),
+            Err(_) => true,
+        },
+        CoreCommand::SetTabState { jsonl } => control
+            .request("set_tab_state", &[("tab_state_jsonl", str_value(jsonl))])
+            .is_ok(),
         CoreCommand::RefreshList => match control.request("list_sessions", &[]) {
             Ok(response) => {
                 let (records, tabs) = parse_list(&response);
@@ -491,6 +582,38 @@ fn serve(control: &mut CoreClient, command: CoreCommand, send: &dyn Fn(CoreEvent
             Err(_) => false,
         },
     }
+}
+
+fn fetch_history(
+    control: &mut CoreClient,
+    query: &str,
+    source: &str,
+    send: &dyn Fn(CoreEvent) -> bool,
+) -> bool {
+    let Ok(response) = control.request(
+        "list_history",
+        &[
+            ("query", str_value(query.to_string())),
+            ("source", str_value(source.to_string())),
+            ("limit", int_value(500)),
+        ],
+    ) else {
+        return true;
+    };
+    let records = field_str(&response, "history_jsonl")
+        .lines()
+        .filter_map(HistoryRecord::from_line)
+        .collect();
+    let filter = control
+        .request("get_recording_filter", &[])
+        .ok()
+        .and_then(|response| RecordingFilter::from_line(field_str(&response, "filter")))
+        .unwrap_or_default();
+    send(CoreEvent::History {
+        records,
+        filter,
+        corrupt_lines: field_int(&response, "corrupt_lines"),
+    })
 }
 
 fn lease_event(session_id: &str, response: &termlink_core::json::JsonObject) -> CoreEvent {

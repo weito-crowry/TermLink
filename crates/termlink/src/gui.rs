@@ -23,7 +23,14 @@ use termlink_terminal::{
     encode_key, Point, SelectionType, Session, Side, TermMode, TerminalSize, ViewSession,
 };
 
+use termlink_core::{search_history, DataStore, HistoryRecord, RecordingFilter};
+
 use crate::core_gui::{CoreCommand, CoreEvent, CoreLink, HeldItem};
+
+/// Shell integration script embedded in the exe (M4); written
+/// under the data directory for local-fallback sessions. Core
+/// sessions get the same script from the Core side.
+const PWSH_INIT: &str = include_str!("../../../shell/pwsh-init.ps1");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabKind {
@@ -61,6 +68,8 @@ struct Tab {
     lease_owner: String,
     interactive: bool,
     held: Vec<HeldItem>,
+    /// Shell-integration inbox for local-fallback tabs (M4).
+    history_inbox: Option<PathBuf>,
 }
 
 impl Tab {
@@ -83,6 +92,7 @@ impl Tab {
             lease_owner: "human".into(),
             interactive: false,
             held: Vec::new(),
+            history_inbox: None,
         }
     }
 
@@ -113,6 +123,7 @@ impl Tab {
             lease_owner: "human".into(),
             interactive: false,
             held: Vec::new(),
+            history_inbox: None,
         }
     }
 
@@ -377,6 +388,19 @@ struct App {
     pending_interrupt: Option<String>,
     /// Interactive shell/REPL lease confirmation pending.
     pending_lease_confirm: Option<String>,
+    /// History UI state (M4).
+    history_open: bool,
+    history_records: Vec<HistoryRecord>,
+    history_query: String,
+    history_source: String,
+    history_filter: RecordingFilter,
+    history_filter_projects: String,
+    history_filter_substrings: String,
+    history_corrupt: i64,
+    history_target: String,
+    data_dir: Option<PathBuf>,
+    local_counter: u64,
+    tab_state_loaded: bool,
 }
 
 struct PendingCreate {
@@ -388,6 +412,7 @@ struct PendingCreate {
 
 impl App {
     fn new(ctx: egui::Context, selftest: Option<PathBuf>) -> App {
+        let is_selftest = selftest.is_some();
         let mut app = App {
             ctx,
             projects: Vec::new(),
@@ -416,6 +441,22 @@ impl App {
             notice: None,
             pending_interrupt: None,
             pending_lease_confirm: None,
+            history_open: false,
+            history_records: Vec::new(),
+            history_query: String::new(),
+            history_source: String::new(),
+            history_filter: RecordingFilter::default(),
+            history_filter_projects: String::new(),
+            history_filter_substrings: String::new(),
+            history_corrupt: 0,
+            history_target: String::new(),
+            data_dir: if is_selftest {
+                Some(std::env::temp_dir().join(format!("termlink-selftest-{}", std::process::id())))
+            } else {
+                crate::core_gui::data_dir()
+            },
+            local_counter: 0,
+            tab_state_loaded: false,
         };
         if app.selftest.is_some() {
             app.core_status = "Core 未接続（selftest）".into();
@@ -439,16 +480,48 @@ impl App {
         app
     }
 
-    fn spawn_local_tab(&mut self, cwd: Option<PathBuf>) -> Option<Tab> {
+    fn spawn_local_tab(&mut self, cwd: Option<PathBuf>, project_id: &str) -> Option<Tab> {
         let ctx = self.ctx.clone();
+        self.local_counter += 1;
+        let session_id = format!("local-{}-{}", std::process::id(), self.local_counter);
+        let mut env = vec![
+            ("TERMLINK_SESSION_ID".to_string(), session_id.clone()),
+            ("TERMLINK_PROJECT_ID".to_string(), project_id.to_string()),
+        ];
+        let mut init_script = None;
+        let mut history_inbox = None;
+        if let Some(dir) = &self.data_dir {
+            let inbox = dir
+                .join("history-inbox")
+                .join(format!("{session_id}.jsonl"));
+            env.push((
+                "TERMLINK_HISTORY_INBOX".to_string(),
+                inbox.to_string_lossy().to_string(),
+            ));
+            history_inbox = Some(inbox);
+            let script = dir.join("shell").join("pwsh-init.ps1");
+            if let Some(parent) = script.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(&script, PWSH_INIT).is_ok() {
+                init_script = Some(script);
+            }
+        }
         let config = SessionConfig {
             cwd: cwd.clone(),
-            env: Vec::new(),
+            env,
+            init_script,
         };
         match Session::spawn(TerminalSize::default(), &config, move || {
             ctx.request_repaint();
         }) {
-            Ok(session) => Some(Tab::local("pwsh".to_string(), session, cwd)),
+            Ok(session) => {
+                let mut tab = Tab::local("pwsh".to_string(), session, cwd);
+                tab.project_id = project_id.to_string();
+                tab.session_id = Some(session_id);
+                tab.history_inbox = history_inbox;
+                Some(tab)
+            }
             Err(e) => {
                 self.spawn_error = Some(e);
                 None
@@ -460,7 +533,7 @@ impl App {
         let cwd = std::env::var_os("USERPROFILE").map(PathBuf::from);
         let name = format!("Project {}", self.next_project_number);
         self.next_project_number += 1;
-        let tab = self.spawn_local_tab(cwd.clone());
+        let tab = self.spawn_local_tab(cwd.clone(), &name.clone());
         self.projects.push(Project {
             project_id: name.clone(),
             name,
@@ -487,6 +560,7 @@ impl App {
             active_tab: 0,
         });
         self.active_project = self.projects.len() - 1;
+        self.sync_tab_state();
         self.request_human_tab(self.active_project, cwd, None, true);
     }
 
@@ -498,7 +572,8 @@ impl App {
         focus: bool,
     ) {
         let Some(core) = &self.core else {
-            if let Some(tab) = self.spawn_local_tab(cwd) {
+            let project_id = self.projects[project_index].project_id.clone();
+            if let Some(tab) = self.spawn_local_tab(cwd, &project_id) {
                 let project = &mut self.projects[project_index];
                 project.tabs.push(tab);
                 if focus {
@@ -531,7 +606,8 @@ impl App {
         });
         if sent.is_err() {
             self.pending_creates.remove(&request_id);
-            if let Some(tab) = self.spawn_local_tab(cwd) {
+            let project_id = self.projects[project_index].project_id.clone();
+            if let Some(tab) = self.spawn_local_tab(cwd, &project_id) {
                 let project = &mut self.projects[project_index];
                 project.tabs.push(tab);
                 if focus {
@@ -578,6 +654,7 @@ impl App {
                 // execution belongs to the Proxy and continues.
                 if !tab.tab_id.is_empty() {
                     self.hidden_tab_ids.insert(tab.tab_id.clone());
+                    self.sync_tab_state();
                 }
             }
         }
@@ -737,7 +814,8 @@ impl App {
                 let any_tab = self.projects.iter().any(|project| !project.tabs.is_empty());
                 if !any_tab && self.pending_creates.is_empty() {
                     let cwd = self.projects[self.active_project].cwd.clone();
-                    if let Some(tab) = self.spawn_local_tab(cwd) {
+                    let project_id = self.projects[self.active_project].project_id.clone();
+                    if let Some(tab) = self.spawn_local_tab(cwd, &project_id) {
                         self.projects[self.active_project].tabs.push(tab);
                     }
                 }
@@ -932,10 +1010,23 @@ impl App {
                     self.request_snapshot(&session_id);
                 }
             }
+            CoreEvent::History {
+                records,
+                filter,
+                corrupt_lines,
+            } => {
+                self.history_records = records;
+                self.history_filter_projects = filter.excluded_projects.join(", ");
+                self.history_filter_substrings = filter.excluded_substrings.join(", ");
+                self.history_filter = filter;
+                self.history_corrupt = corrupt_lines;
+            }
+            CoreEvent::TabState { jsonl } => self.apply_tab_state(&jsonl),
             CoreEvent::CreateFailed { request_id, error } => {
                 self.spawn_error = Some(error);
                 if let Some(pending) = self.pending_creates.remove(&request_id) {
-                    if let Some(tab) = self.spawn_local_tab(pending.cwd) {
+                    let project_id = self.projects[pending.project_index].project_id.clone();
+                    if let Some(tab) = self.spawn_local_tab(pending.cwd, &project_id) {
                         let project = &mut self.projects[pending.project_index];
                         project.tabs.push(tab);
                         if pending.focus {
@@ -1000,6 +1091,317 @@ impl App {
         }
         summary.push_str("--- ここから人間用セッション ---\r\n");
         self.request_human_tab(project_index, cwd, Some(summary), true);
+    }
+
+    /// Persist project definitions and hidden Codex tabs via
+    /// Core (single writer). Active selection persistence is
+    /// M7 settings scope; only structure is stored here.
+    fn sync_tab_state(&self) {
+        if !self.tab_state_loaded {
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        let mut lines: Vec<String> = Vec::new();
+        for project in &self.projects {
+            lines.push(termlink_core::json::encode_object(&[
+                (
+                    "kind",
+                    termlink_core::json::JsonValue::Str("project".into()),
+                ),
+                (
+                    "project_id",
+                    termlink_core::json::JsonValue::Str(project.project_id.clone()),
+                ),
+                (
+                    "name",
+                    termlink_core::json::JsonValue::Str(project.name.clone()),
+                ),
+                (
+                    "cwd",
+                    termlink_core::json::JsonValue::Str(
+                        project
+                            .cwd
+                            .as_ref()
+                            .map(|path| path.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                    ),
+                ),
+            ]));
+        }
+        for tab_id in &self.hidden_tab_ids {
+            lines.push(termlink_core::json::encode_object(&[
+                ("kind", termlink_core::json::JsonValue::Str("hidden".into())),
+                (
+                    "tab_id",
+                    termlink_core::json::JsonValue::Str(tab_id.clone()),
+                ),
+            ]));
+        }
+        let _ = core.commands.send(CoreCommand::SetTabState {
+            jsonl: lines.join("\n"),
+        });
+    }
+
+    fn apply_tab_state(&mut self, jsonl: &str) {
+        for line in jsonl.lines() {
+            let Ok(object) = termlink_core::json::decode_object(line) else {
+                continue;
+            };
+            let get = |key: &str| {
+                object
+                    .get(key)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            match get("kind").as_str() {
+                "project" => {
+                    let project_id = get("project_id");
+                    if project_id.is_empty()
+                        || self
+                            .projects
+                            .iter()
+                            .any(|project| project.project_id == project_id)
+                    {
+                        continue;
+                    }
+                    let cwd = get("cwd");
+                    self.projects.push(Project {
+                        name: {
+                            let name = get("name");
+                            if name.is_empty() {
+                                project_id.clone()
+                            } else {
+                                name
+                            }
+                        },
+                        project_id,
+                        cwd: if cwd.is_empty() {
+                            None
+                        } else {
+                            Some(PathBuf::from(cwd))
+                        },
+                        tabs: Vec::new(),
+                        active_tab: 0,
+                    });
+                }
+                "hidden" => {
+                    let tab_id = get("tab_id");
+                    if !tab_id.is_empty() {
+                        self.hidden_tab_ids.insert(tab_id.clone());
+                        for project in &mut self.projects {
+                            project.tabs.retain(|tab| tab.tab_id != tab_id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.tab_state_loaded = true;
+    }
+
+    fn open_history(&mut self) {
+        self.history_open = true;
+        self.refresh_history();
+    }
+
+    fn refresh_history(&mut self) {
+        if self.core_connected {
+            if let Some(core) = &self.core {
+                let _ = core.commands.send(CoreCommand::ListHistory {
+                    query: self.history_query.clone(),
+                    source: self.history_source.clone(),
+                });
+                return;
+            }
+        }
+        self.refresh_history_local();
+    }
+
+    /// Local fallback: ingest shell inboxes into the GUI's own
+    /// history segment (record ids deduplicate against Core's
+    /// segment later), then read the merged history directly.
+    fn refresh_history_local(&mut self) {
+        let Some(dir) = self.data_dir.clone() else {
+            return;
+        };
+        let store = DataStore::new(dir.clone(), "gui");
+        let filter = store.load_recording_filter();
+        let inbox_dir = dir.join("history-inbox");
+        if let Ok(entries) = std::fs::read_dir(&inbox_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "jsonl") {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        for line in text.lines() {
+                            if let Some(record) = HistoryRecord::from_line(line) {
+                                if filter.should_record(&record.project_id, &record.command) {
+                                    let _ = store.append_history(&record);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(read) = store.read_history() {
+            self.history_corrupt = read.corrupt_lines as i64;
+            self.history_records =
+                search_history(&read.records, &self.history_query, &self.history_source)
+                    .into_iter()
+                    .take(500)
+                    .cloned()
+                    .collect();
+        }
+        self.history_filter_projects = filter.excluded_projects.join(", ");
+        self.history_filter_substrings = filter.excluded_substrings.join(", ");
+        self.history_filter = filter;
+    }
+
+    fn history_delete(&mut self, record_id: &str) {
+        if self.core_connected {
+            if let Some(core) = &self.core {
+                let _ = core.commands.send(CoreCommand::DeleteHistory {
+                    record_id: record_id.to_string(),
+                    query: self.history_query.clone(),
+                    source: self.history_source.clone(),
+                });
+                return;
+            }
+        }
+        if let Some(dir) = &self.data_dir {
+            let _ = DataStore::new(dir.clone(), "gui").delete_history(record_id);
+        }
+        self.refresh_history_local();
+    }
+
+    fn history_pin(&mut self, record_id: &str, pinned: bool) {
+        if self.core_connected {
+            if let Some(core) = &self.core {
+                let _ = core.commands.send(CoreCommand::PinHistory {
+                    record_id: record_id.to_string(),
+                    pinned,
+                    query: self.history_query.clone(),
+                    source: self.history_source.clone(),
+                });
+                return;
+            }
+        }
+        if let Some(dir) = &self.data_dir {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let _ = DataStore::new(dir.clone(), "gui").pin_history(record_id, pinned, ts);
+        }
+        self.refresh_history_local();
+    }
+
+    fn history_save_filter(&mut self) {
+        let split = |text: &str| -> Vec<String> {
+            text.split(',')
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect()
+        };
+        self.history_filter.excluded_projects = split(&self.history_filter_projects);
+        self.history_filter.excluded_substrings = split(&self.history_filter_substrings);
+        if self.core_connected {
+            if let Some(core) = &self.core {
+                let _ = core.commands.send(CoreCommand::SetRecordingFilter {
+                    filter: self.history_filter.clone(),
+                    query: self.history_query.clone(),
+                    source: self.history_source.clone(),
+                });
+                return;
+            }
+        }
+        if let Some(dir) = &self.data_dir {
+            let _ = DataStore::new(dir.clone(), "gui").save_recording_filter(&self.history_filter);
+        }
+        self.refresh_history_local();
+    }
+
+    /// Human tabs that can receive a re-run, as (key, label).
+    fn history_targets(&self) -> Vec<(String, String)> {
+        let mut targets = Vec::new();
+        for (project_index, project) in self.projects.iter().enumerate() {
+            for (tab_index, tab) in project.tabs.iter().enumerate() {
+                if tab.kind == TabKind::Human && tab.running() {
+                    targets.push((
+                        format!("{project_index}:{tab_index}"),
+                        format!("{} / {}", project.name, tab.title),
+                    ));
+                }
+            }
+        }
+        targets
+    }
+
+    /// Explicit re-run: move to the recorded cwd, then send the
+    /// command. Multi-line commands go through bracketed paste
+    /// when available so they arrive as one edit buffer, then
+    /// Enter executes. Nothing runs without this action.
+    fn history_rerun(&mut self, record: &HistoryRecord) {
+        let targets = self.history_targets();
+        let key = if targets.iter().any(|(key, _)| *key == self.history_target) {
+            self.history_target.clone()
+        } else {
+            // Default: active tab if human, else first human tab.
+            let active = format!(
+                "{}:{}",
+                self.active_project,
+                self.projects
+                    .get(self.active_project)
+                    .map(|project| project.active_tab)
+                    .unwrap_or(0)
+            );
+            if targets.iter().any(|(key, _)| *key == active) {
+                active
+            } else {
+                targets
+                    .first()
+                    .map(|(key, _)| key.clone())
+                    .unwrap_or_default()
+            }
+        };
+        let Some((project_index, tab_index)) = key
+            .split_once(':')
+            .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+        else {
+            self.notice = Some("再実行先の人間用タブがありません".into());
+            return;
+        };
+        self.active_project = project_index;
+        if let Some(project) = self.projects.get_mut(project_index) {
+            project.active_tab = tab_index;
+        }
+        let Some(tab) = self
+            .projects
+            .get_mut(project_index)
+            .and_then(|project| project.tabs.get_mut(tab_index))
+        else {
+            return;
+        };
+        tab.scroll_bottom();
+        if !record.cwd_before.is_empty() {
+            let escaped = record.cwd_before.replace('\'', "''");
+            tab.write_str(&format!("Set-Location -LiteralPath '{escaped}'\r"));
+        }
+        let bracketed = tab.mode().contains(TermMode::BRACKETED_PASTE);
+        match prepare_paste(&record.command, bracketed) {
+            PasteAction::Send(bytes) => {
+                tab.write_str(&bytes);
+                tab.write_str("\r");
+            }
+            PasteAction::Confirm { text, .. } => {
+                // Explicit re-run is the confirmation.
+                tab.write_str(&confirmed_paste_bytes(&text));
+                tab.write_str("\r");
+            }
+        }
+        self.history_open = false;
+        self.notice = Some("履歴から再実行しました".into());
     }
 
     fn cycle_tab(&mut self, forward: bool) {
@@ -1114,7 +1516,7 @@ impl App {
         for event in events {
             match event {
                 egui::Event::Text(text) => {
-                    if self.search_open {
+                    if self.search_open || self.history_open {
                         continue;
                     }
                     if self.active_tab_is_codex() && !self.active_tab_human_lease() {
@@ -1210,6 +1612,10 @@ impl App {
                     self.add_tab();
                     return true;
                 }
+                egui::Key::H => {
+                    self.open_history();
+                    return true;
+                }
                 _ => {}
             }
         }
@@ -1261,6 +1667,7 @@ enum MenuAction {
     SelectAll,
     ClearSelection,
     Search,
+    History,
     ToggleRightClickPaste,
     NextTab,
     PrevTab,
@@ -1296,6 +1703,7 @@ impl App {
                 self.search_open = true;
                 self.search_last_line = None;
             }
+            MenuAction::History => self.open_history(),
             MenuAction::ToggleRightClickPaste => {
                 self.right_click_paste = !self.right_click_paste;
             }
@@ -1377,6 +1785,10 @@ impl App {
                     ui.separator();
                     if ui.button("検索  Ctrl+Shift+F").clicked() {
                         action = Some(MenuAction::Search);
+                        ui.close();
+                    }
+                    if ui.button("履歴  Ctrl+Shift+H").clicked() {
+                        action = Some(MenuAction::History);
                         ui.close();
                     }
                     ui.separator();
@@ -1548,6 +1960,10 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.history_open {
+            self.history_window(ctx);
+        }
+
         if let Some(session_id) = self.pending_interrupt.clone() {
             let mut decision: Option<bool> = None;
             egui::Window::new("実行の中断確認")
@@ -1653,6 +2069,173 @@ impl App {
                 Some(false) => self.pending_paste = None,
                 None => {}
             }
+        }
+    }
+
+    /// History list (M4): unified manual/Codex entries with
+    /// search, source filter, pin, delete, explicit re-run to a
+    /// chosen human tab, and recording-exclusion controls.
+    fn history_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut refresh = false;
+        let mut save_filter = false;
+        let mut rerun: Option<HistoryRecord> = None;
+        let mut delete: Option<String> = None;
+        let mut pin: Option<(String, bool)> = None;
+        let targets = self.history_targets();
+        egui::Window::new("履歴")
+            .open(&mut open)
+            .default_width(720.0)
+            .default_height(520.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("検索:");
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.history_query)
+                            .desired_width(220.0)
+                            .hint_text("コマンド・プロジェクト・cwd"),
+                    );
+                    if edit.changed() {
+                        refresh = true;
+                    }
+                    for (value, label) in [("", "すべて"), ("manual", "人間"), ("codex", "Codex")]
+                    {
+                        if ui
+                            .selectable_label(self.history_source == value, label)
+                            .clicked()
+                        {
+                            self.history_source = value.to_string();
+                            refresh = true;
+                        }
+                    }
+                    if ui.button("更新").clicked() {
+                        refresh = true;
+                    }
+                    ui.label(format!("{}件", self.history_records.len()));
+                    if self.history_corrupt > 0 {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            format!("破損行 {}", self.history_corrupt),
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("再実行先:");
+                    let current = targets
+                        .iter()
+                        .find(|(key, _)| *key == self.history_target)
+                        .map(|(_, label)| label.clone())
+                        .unwrap_or_else(|| "（アクティブな人間用タブ）".into());
+                    egui::ComboBox::from_id_salt("history_target")
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            for (key, label) in &targets {
+                                if ui
+                                    .selectable_label(&self.history_target == key, label)
+                                    .clicked()
+                                {
+                                    self.history_target = key.clone();
+                                }
+                            }
+                        });
+                    if targets.is_empty() {
+                        ui.label("人間用タブがありません");
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for record in self.history_records.clone() {
+                            ui.horizontal(|ui| {
+                                let (badge, color) = if record.source == "codex" {
+                                    ("Codex", egui::Color32::from_rgb(0x3f, 0xd6, 0x8f))
+                                } else {
+                                    ("人間", egui::Color32::LIGHT_BLUE)
+                                };
+                                ui.colored_label(color, badge);
+                                if record.pinned {
+                                    ui.label("★");
+                                }
+                                let command: String = record
+                                    .command
+                                    .replace(['\r', '\n'], " ⏎ ")
+                                    .chars()
+                                    .take(110)
+                                    .collect();
+                                ui.label(command);
+                            });
+                            ui.horizontal(|ui| {
+                                ui.weak(format!(
+                                    "{} / {} / 終了コード {}",
+                                    record.project_id,
+                                    record.cwd_before,
+                                    record
+                                        .exit_code
+                                        .map(|code| code.to_string())
+                                        .unwrap_or_else(|| "-".into())
+                                ));
+                                if ui.small_button("再実行").clicked() {
+                                    rerun = Some(record.clone());
+                                }
+                                if ui
+                                    .small_button(if record.pinned {
+                                        "ピン解除"
+                                    } else {
+                                        "ピン留め"
+                                    })
+                                    .clicked()
+                                {
+                                    pin = Some((record.id.clone(), !record.pinned));
+                                }
+                                if ui.small_button("削除").clicked() {
+                                    delete = Some(record.id.clone());
+                                }
+                            });
+                            ui.separator();
+                        }
+                        if self.history_records.is_empty() {
+                            ui.label("履歴がありません。コマンドを実行すると記録されます。");
+                        }
+                    });
+                ui.separator();
+                ui.label("記録除外（秘密値を含むコマンドを履歴に残さないため）");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.history_filter.paused, "記録を一時停止");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("除外プロジェクト（カンマ区切り）:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.history_filter_projects)
+                            .desired_width(240.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("除外文字列（カンマ区切り）:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.history_filter_substrings)
+                            .desired_width(240.0),
+                    );
+                    if ui.button("除外設定を保存").clicked() {
+                        save_filter = true;
+                    }
+                });
+            });
+        self.history_open = open;
+        if refresh {
+            self.refresh_history();
+        }
+        if save_filter {
+            self.history_save_filter();
+        }
+        if let Some((record_id, pinned)) = pin {
+            self.history_pin(&record_id, pinned);
+        }
+        if let Some(record_id) = delete {
+            self.history_delete(&record_id);
+        }
+        if let Some(record) = rerun {
+            self.history_rerun(&record);
         }
     }
 
@@ -1910,8 +2493,7 @@ impl eframe::App for App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled(false, egui::Button::new("設定（M7）"));
                 if ui.button("履歴").clicked() {
-                    self.search_open = true;
-                    self.search_last_line = None;
+                    self.open_history();
                 }
             });
         });
@@ -1934,6 +2516,7 @@ enum Phase {
     Resize,
     Flood,
     SecondTab,
+    HistoryRerun,
     Done,
 }
 
@@ -2229,13 +2812,57 @@ impl App {
                     let st = self.selftest.as_mut().unwrap();
                     st.record("second_tab_output", true);
                     st.record("tab_isolation", isolated);
+                    // M4: history capture from the shell inbox,
+                    // then explicit re-run of the Japanese
+                    // command into the second tab.
+                    self.refresh_history_local();
+                    let captured = self
+                        .history_records
+                        .iter()
+                        .any(|record| record.command.contains("SECOND-"));
+                    let japanese = self
+                        .history_records
+                        .iter()
+                        .find(|record| record.command.contains("日本語"))
+                        .cloned();
+                    let st = self.selftest.as_mut().unwrap();
+                    st.record("history_capture", captured);
+                    st.record("history_japanese_record", japanese.is_some());
+                    match japanese {
+                        Some(record) => {
+                            self.history_target = format!("{}:1", self.active_project);
+                            self.history_rerun(&record);
+                            self.selftest.as_mut().unwrap().goto(Phase::HistoryRerun);
+                        }
+                        None => {
+                            st.record("history_rerun_output", false);
+                            self.finish_selftest();
+                        }
+                    }
+                } else if self.selftest.as_ref().unwrap().timed_out(20) {
+                    self.selftest
+                        .as_mut()
+                        .unwrap()
+                        .record("second_tab_output", false);
+                    self.finish_selftest();
+                }
+            }
+            Phase::HistoryRerun => {
+                let ok = self.projects[self.active_project]
+                    .tabs
+                    .get(1)
+                    .map(|tab| tab.grid_text().contains("日本語テストOK"))
+                    .unwrap_or(false);
+                if ok {
+                    let st = self.selftest.as_mut().unwrap();
+                    st.record("history_rerun_output", true);
                     st.goto(Phase::Done);
                     self.finish_selftest();
                 } else if self.selftest.as_ref().unwrap().timed_out(20) {
                     self.selftest
                         .as_mut()
                         .unwrap()
-                        .record("second_tab_output", false);
+                        .record("history_rerun_output", false);
                     self.finish_selftest();
                 }
             }
