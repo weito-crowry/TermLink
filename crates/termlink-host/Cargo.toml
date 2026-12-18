@@ -1,0 +1,32 @@
+[package]
+name = "termlink-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TermLink Core host: session ownership, Named Pipe IPC and VT state"
+
+[dependencies]
+termlink-core = { path = "../termlink-core" }
+termlink-terminal = { path = "../termlink-terminal" }
+alacritty_terminal = "0.26"
+
+[target.'cfg(windows)'.dependencies]
+# Named Pipe server, ACLs, client identity and Job Object
+# containment for Core-owned sessions. Same version the proxy
+# crate already pins from the workspace lockfile.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[lints.rust]
+# Workspace default is unsafe_code = "forbid"; this crate opts out
+# because pipe.rs and job.rs need documented Win32 FFI calls.
+# Unsafe is confined to those modules.
+unsafe_code = "allow"

@@ -36,6 +36,25 @@ pub struct GuiOptions {
 
 pub fn run(options: GuiOptions) -> Result<(), String> {
     let selftest = options.selftest.clone();
+    if selftest.is_none() {
+        // Start Core on demand (N1). GUI sessions still live in
+        // this process until N3; Core presence is what later
+        // reconnect and Codex auto-tab work builds on. Failure
+        // is non-fatal: the GUI keeps working without Core.
+        std::thread::spawn(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                let data_dir = std::env::var("LOCALAPPDATA")
+                    .ok()
+                    .filter(|dir| !dir.is_empty())
+                    .map(|dir| PathBuf::from(dir).join("TermLink").join("data"));
+                termlink_host::ensure_core(
+                    &exe,
+                    termlink_host::DEFAULT_PIPE_NAME,
+                    data_dir.as_deref(),
+                );
+            }
+        });
+    }
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 600.0])

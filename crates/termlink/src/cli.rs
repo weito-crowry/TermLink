@@ -1,4 +1,4 @@
-//! Argument handling for the `proxy` and `hook` roles.
+//! Argument handling for the `core`, `proxy` and `hook` roles.
 //!
 //! These roles are invoked by Codex hooks, not typed by hand, so
 //! the interface favours explicit named arguments that survive
@@ -66,6 +66,29 @@ fn exe_path(args: &Args) -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
         .unwrap_or_else(|| PathBuf::from("termlink.exe"))
+}
+
+pub fn run_core_role(args: &[String]) -> i32 {
+    let args = Args::new(args);
+    let mut options = termlink_host::CoreOptions {
+        data_dir: data_dir(&args),
+        ..Default::default()
+    };
+    if let Some(pipe) = args.flag("--pipe") {
+        options.pipe_name = pipe;
+    }
+    if let Some(idle_ms) = args.flag("--idle-exit-ms") {
+        if let Ok(idle_ms) = idle_ms.parse::<u64>() {
+            options.idle_exit = std::time::Duration::from_millis(idle_ms);
+        }
+    }
+    match termlink_host::run_core(&options) {
+        Ok(_) => 0,
+        Err(error) => {
+            eprintln!("termlink core: {error}");
+            1
+        }
+    }
 }
 
 pub fn run_proxy_role(args: &[String]) -> i32 {

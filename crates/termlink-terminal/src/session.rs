@@ -160,9 +160,18 @@ impl Session {
     }
 
     /// Drain pending PTY output into the grid. Returns bytes consumed.
-    /// Bounded per call so a flooding command cannot starve the UI;
-    /// remaining output is consumed on the next frame.
     pub fn pump(&mut self) -> usize {
+        self.pump_observed(&mut |_| {})
+    }
+
+    /// Like `pump`, but each raw chunk is also handed to
+    /// `observer` before grid processing. Core uses this to keep
+    /// its authoritative VT state and sequence-numbered diffs
+    /// (design v2.1 section 5.4) while this session keeps owning
+    /// the ConPTY and answering terminal queries.
+    /// Bounded per call so a flooding command cannot starve the
+    /// caller; remaining output is consumed on the next call.
+    pub fn pump_observed(&mut self, observer: &mut dyn FnMut(&[u8])) -> usize {
         const MAX_BYTES_PER_PUMP: usize = 1 << 20;
         let mut total = 0;
         while total < MAX_BYTES_PER_PUMP {
@@ -170,6 +179,7 @@ impl Session {
                 Ok(chunk) => {
                     total += chunk.len();
                     self.bytes_received += chunk.len() as u64;
+                    observer(&chunk);
                     self.processor.advance(&mut self.term, &chunk);
                 }
                 Err(_) => break,
@@ -184,8 +194,18 @@ impl Session {
 
     /// Send input bytes to the shell.
     pub fn write_str(&mut self, text: &str) {
-        let _ = self.writer.write_all(text.as_bytes());
+        self.write_bytes(text.as_bytes());
+    }
+
+    /// Send raw input bytes to the shell (Core stdin injection).
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        let _ = self.writer.write_all(bytes);
         let _ = self.writer.flush();
+    }
+
+    /// Shell process id, for Job Object containment by the owner.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.process_id()
     }
 
     /// Resize the PTY and the grid together.

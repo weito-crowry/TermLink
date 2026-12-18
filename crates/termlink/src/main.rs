@@ -3,6 +3,7 @@
 //! One executable serves three roles, selected by the first argument:
 //!
 //! - no argument, or `gui`: the terminal GUI (M2)
+//! - `core`: the session-owning Core host (N1), started on demand
 //! - `proxy`: the command proxy used by the Codex hook rewrite (M5)
 //! - `hook`: the Codex `PreToolUse` / `PostToolUse` handler (M5)
 //!
@@ -21,6 +22,7 @@ use std::process::ExitCode;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Gui,
+    Core,
     Proxy,
     Hook,
     Help,
@@ -30,6 +32,7 @@ enum Role {
 fn parse_role(args: &[String]) -> Result<Role, String> {
     match args.first().map(String::as_str) {
         None | Some("gui") => Ok(Role::Gui),
+        Some("core") => Ok(Role::Core),
         Some("proxy") => Ok(Role::Proxy),
         Some("hook") => Ok(Role::Hook),
         Some("--help" | "-h" | "help") => Ok(Role::Help),
@@ -44,6 +47,7 @@ fn print_help() {
     println!("Usage:");
     println!("  termlink          start the GUI");
     println!("  termlink gui      start the GUI");
+    println!("  termlink core     run the Core host (started on demand)");
     println!("  termlink proxy    run as the command proxy (used by hooks)");
     println!("  termlink hook     Codex hook handler (pre|post|register|unregister|check)");
     println!("  termlink --help   show this help");
@@ -74,6 +78,10 @@ fn main() -> ExitCode {
                     ExitCode::from(1)
                 }
             }
+        }
+        Ok(Role::Core) => {
+            let code = cli::run_core_role(&args[1..]);
+            std::process::exit(code);
         }
         Ok(Role::Proxy) => {
             let code = cli::run_proxy_role(&args[1..]);
@@ -108,6 +116,7 @@ mod tests {
 
     #[test]
     fn roles_parse() {
+        assert_eq!(parse_role(&args(&["core"])), Ok(Role::Core));
         assert_eq!(parse_role(&args(&["proxy"])), Ok(Role::Proxy));
         assert_eq!(parse_role(&args(&["hook"])), Ok(Role::Hook));
     }

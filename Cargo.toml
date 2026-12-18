@@ -5,6 +5,7 @@ members = [
     "crates/termlink-core",
     "crates/termlink-terminal",
     "crates/termlink-proxy",
+    "crates/termlink-host",
 ]
 
 [workspace.package]

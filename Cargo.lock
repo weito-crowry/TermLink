@@ -2863,6 +2863,7 @@ dependencies = [
  "arboard",
  "eframe",
  "termlink-core",
+ "termlink-host",
  "termlink-proxy",
  "termlink-terminal",
 ]
@@ -2870,6 +2871,16 @@ dependencies = [
 [[package]]
 name = "termlink-core"
 version = "0.1.0"
+
+[[package]]
+name = "termlink-host"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "termlink-core",
+ "termlink-terminal",
+ "windows-sys 0.59.0",
+]
 
 [[package]]
 name = "termlink-proxy"
