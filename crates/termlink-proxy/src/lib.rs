@@ -11,7 +11,15 @@
 //! 2. Hook input must be decoded as UTF-8 explicitly, otherwise
 //!    Japanese text in single quotes is mangled.
 //!
-//! The proxy process itself arrives in M5.
+//! M5 adds the proxy process (`runner`), hook handling (`hook`),
+//! deterministic non-destructive registration (`registration`)
+//! and Windows job-object containment (`job`).
+
+pub mod hook;
+pub mod job;
+pub mod json;
+pub mod registration;
+pub mod runner;
 
 /// Suffix appended to a rewritten command so the outer PowerShell
 /// exits with the proxy's exit code.

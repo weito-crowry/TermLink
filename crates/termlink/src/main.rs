@@ -11,6 +11,7 @@
 //! changing definition forces re-trust. Unimplemented roles fail
 //! loudly instead of pretending to succeed.
 
+mod cli;
 mod gui;
 
 use std::env;
@@ -44,7 +45,7 @@ fn print_help() {
     println!("  termlink          start the GUI");
     println!("  termlink gui      start the GUI");
     println!("  termlink proxy    run as the command proxy (used by hooks)");
-    println!("  termlink hook     run as the Codex hook handler");
+    println!("  termlink hook     Codex hook handler (pre|post|register|unregister|check)");
     println!("  termlink --help   show this help");
     println!("  termlink --version");
 }
@@ -74,9 +75,15 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(role) => {
-            eprintln!("termlink: {role:?} role is not implemented yet");
-            ExitCode::from(2)
+        Ok(Role::Proxy) => {
+            let code = cli::run_proxy_role(&args[1..]);
+            // Preserve the full child exit code, including values
+            // ExitCode (u8) cannot carry.
+            std::process::exit(code);
+        }
+        Ok(Role::Hook) => {
+            let code = cli::run_hook_role(&args[1..]);
+            std::process::exit(code);
         }
         Err(message) => {
             eprintln!("termlink: {message}");

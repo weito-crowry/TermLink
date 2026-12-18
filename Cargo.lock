@@ -2875,6 +2875,7 @@ name = "termlink-proxy"
 version = "0.1.0"
 dependencies = [
  "termlink-core",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

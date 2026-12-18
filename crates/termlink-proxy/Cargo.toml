@@ -8,5 +8,18 @@ description = "TermLink command proxy and Codex hook handling"
 [dependencies]
 termlink-core = { path = "../termlink-core" }
 
-[lints]
-workspace = true
+[target.'cfg(windows)'.dependencies]
+# Job Object containment for proxied child trees (see job.rs).
+# Already present transitively via the GUI stack; pinned to the
+# version in the workspace lockfile.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[lints.rust]
+# Workspace default is unsafe_code = "forbid"; this crate opts out
+# because job.rs needs documented Win32 FFI calls. Unsafe is
+# confined to that module.
+unsafe_code = "allow"
