@@ -1,0 +1,17 @@
+# Rust build output
+/target/
+*.rs.bk
+
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+
+# Visual Studio per-user files
+.vs/
+*.user
+*.suo
+
+# Windows-generated files
+Thumbs.db
+Desktop.ini
