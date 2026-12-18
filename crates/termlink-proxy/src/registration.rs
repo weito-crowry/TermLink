@@ -217,6 +217,19 @@ pub struct CheckReport {
     /// A simulated PreToolUse payload rewrites through the proxy
     /// with exit-code propagation.
     pub rewrite_simulation_ok: bool,
+    /// Registered entries byte-match the definition generated
+    /// from the current options. When false after a registration
+    /// exists, the definition changed (exe path, project, data
+    /// directory, ...) and Codex trust must be granted again
+    /// for the new definition (M6 registration UX).
+    pub definition_current: bool,
+    /// Exe path named by the registered PreToolUse entry, when
+    /// one is registered. Lets the GUI show that registration
+    /// points at a different (e.g. moved or stale) exe.
+    pub registered_exe_path: String,
+    /// Existing hooks.json could not be parsed; registration
+    /// refuses to modify it (non-destructive rule).
+    pub hooks_file_invalid: bool,
 }
 
 impl CheckReport {
@@ -247,10 +260,63 @@ impl CheckReport {
                 "rewrite_simulation_ok".to_string(),
                 Value::Bool(self.rewrite_simulation_ok),
             ),
+            (
+                "definition_current".to_string(),
+                Value::Bool(self.definition_current),
+            ),
+            (
+                "registered_exe_path".to_string(),
+                Value::Str(self.registered_exe_path.clone()),
+            ),
+            (
+                "hooks_file_invalid".to_string(),
+                Value::Bool(self.hooks_file_invalid),
+            ),
             ("ok".to_string(), Value::Bool(self.ok())),
         ])
         .to_compact()
     }
+}
+
+fn event_termlink_entry<'a>(root: &'a Value, event: &str) -> Option<&'a Value> {
+    root.get("hooks")
+        .and_then(|hooks| hooks.get(event))
+        .and_then(Value::as_array)
+        .and_then(|entries| entries.iter().find(|entry| is_termlink_entry(entry)))
+}
+
+/// Extract the exe path from a generated hook command of the
+/// form `& '<exe>' hook pre ...` (single quotes doubled).
+fn exe_from_hook_command(command: &str) -> String {
+    let Some(rest) = command.trim_start().strip_prefix("& '") else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                return out;
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    String::new()
+}
+
+fn registered_exe_path(root: &Value) -> String {
+    event_termlink_entry(root, "PreToolUse")
+        .and_then(|entry| entry.get("hooks"))
+        .and_then(Value::as_array)
+        .and_then(|hooks| hooks.first())
+        .and_then(|hook| hook.get("command"))
+        .and_then(Value::as_str)
+        .map(exe_from_hook_command)
+        .unwrap_or_default()
 }
 
 fn event_has_termlink(root: &Value, event: &str) -> bool {
@@ -264,7 +330,9 @@ fn event_has_termlink(root: &Value, event: &str) -> bool {
 /// Definition-level self-check. Does not prove Codex trust or
 /// real-path firing; those need the user's `/hooks` trust step.
 pub fn check(hooks_file: &Path, options: &RegistrationOptions) -> CheckReport {
-    let root = load_hooks_file(hooks_file).unwrap_or(Value::Object(vec![]));
+    let loaded = load_hooks_file(hooks_file);
+    let hooks_file_invalid = loaded.is_err();
+    let root = loaded.unwrap_or(Value::Object(vec![]));
     let simulation = {
         let payload = parse(
             r#"{"session_id":"check","cwd":"C:\\check","tool_name":"Bash","tool_use_id":"check-1","tool_input":{"command":"Write-Output 'check'"}}"#,
@@ -291,12 +359,18 @@ pub fn check(hooks_file: &Path, options: &RegistrationOptions) -> CheckReport {
             })
             .unwrap_or(false)
     };
+    let definition_current = event_termlink_entry(&root, "PreToolUse")
+        == Some(&entry("pre", PRE_STATUS, options))
+        && event_termlink_entry(&root, "PostToolUse") == Some(&entry("post", POST_STATUS, options));
     CheckReport {
         hooks_file_exists: hooks_file.exists(),
         pre_registered: event_has_termlink(&root, "PreToolUse"),
         post_registered: event_has_termlink(&root, "PostToolUse"),
         exe_exists: options.exe_path.exists(),
         rewrite_simulation_ok: simulation,
+        definition_current,
+        registered_exe_path: registered_exe_path(&root),
+        hooks_file_invalid,
     }
 }
 
@@ -389,5 +463,25 @@ mod tests {
         assert!(after.pre_registered && after.post_registered);
         // exe path is fictional in this test.
         assert!(!after.exe_exists);
+        assert!(after.definition_current);
+        assert_eq!(after.registered_exe_path, "C:\\TermLink\\termlink.exe");
+        assert!(!after.hooks_file_invalid);
+        // A changed exe path is a changed definition: trust must
+        // be granted again, and check must say so.
+        let mut moved = options();
+        moved.exe_path = PathBuf::from("C:\\elsewhere\\termlink.exe");
+        let stale = check(&file, &moved);
+        assert!(stale.pre_registered);
+        assert!(!stale.definition_current);
+    }
+
+    #[test]
+    fn check_flags_invalid_hooks_file() {
+        let file = temp_file("check-invalid");
+        std::fs::write(&file, "{not json").unwrap();
+        let report = check(&file, &options());
+        assert!(report.hooks_file_invalid);
+        assert!(!report.pre_registered);
+        assert!(!report.ok());
     }
 }

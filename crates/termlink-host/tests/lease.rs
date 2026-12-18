@@ -276,3 +276,86 @@ fn interactive_command_requires_confirmation() {
     assert_eq!(outcome, termlink_host::CoreOutcome::Stopped);
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn tty_session_refuses_lease_but_allows_interrupt() {
+    // M6: TTY-inherited executions register for the automatic
+    // tab and interrupt, but lease input cannot be injected
+    // through inherited stdio and must be refused explicitly.
+    let pipe_name = unique_pipe("tty");
+    let data_dir =
+        std::env::temp_dir().join(format!("termlink-m6-tty-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let options = CoreOptions {
+        pipe_name: pipe_name.clone(),
+        data_dir: Some(data_dir.clone()),
+        idle_exit: Duration::from_secs(60),
+        lease_ttl: Duration::from_secs(120),
+    };
+    let core_thread = std::thread::spawn(move || run_core(&options));
+    let mut gui = connect_retry(&pipe_name, Role::Gui);
+    let mut proxy = connect_retry(&pipe_name, Role::Proxy);
+    let registered = proxy
+        .request(
+            "register_codex_session",
+            &[
+                ("project_id", str_value("test")),
+                ("cwd", str_value("")),
+                ("command", str_value("Read-Host prompt")),
+                (
+                    "rewritten_command",
+                    str_value("termlink proxy --command Read-Host"),
+                ),
+                ("execution_id", str_value("exec-m6-tty")),
+                ("codex_thread_id", str_value("thread-m6")),
+                ("tty", JsonValue::Bool(true)),
+                ("cols", int_value(80)),
+                ("rows", int_value(24)),
+            ],
+        )
+        .expect("register tty");
+    let session_id = field_str(&registered, "session_id").to_string();
+    let token = field_str(&registered, "token").to_string();
+
+    let listed = gui.request("list_sessions", &[]).expect("list");
+    let sessions = field_str(&listed, "sessions_jsonl");
+    assert!(sessions.contains("\"tty\":true"), "{sessions}");
+    assert!(sessions.contains("rewritten_command"), "{sessions}");
+
+    assert!(gui
+        .request(
+            "acquire_lease",
+            &[("session_id", str_value(session_id.clone()))],
+        )
+        .is_err());
+    assert!(gui
+        .request(
+            "input",
+            &[
+                ("session_id", str_value(session_id.clone())),
+                ("data_b64", str_value(base64_encode(b"nope\r"))),
+            ],
+        )
+        .is_err());
+    // Interrupt still queues a control message for the Proxy.
+    gui.request(
+        "interrupt",
+        &[("session_id", str_value(session_id.clone()))],
+    )
+    .expect("interrupt tty");
+    let polled = proxy
+        .request(
+            "poll_control",
+            &[
+                ("session_id", str_value(session_id)),
+                ("token", str_value(token)),
+            ],
+        )
+        .expect("poll");
+    assert!(field_str(&polled, "controls_jsonl").contains("\"kind\":\"interrupt\""));
+
+    gui.request("shutdown", &[]).expect("shutdown");
+    let outcome = core_thread.join().expect("core thread").expect("core run");
+    assert_eq!(outcome, termlink_host::CoreOutcome::Stopped);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

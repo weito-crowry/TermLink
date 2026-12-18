@@ -275,6 +275,7 @@ mod tests {
             finished_ms: finished,
             exit_code: if finished > 0 { Some(0) } else { None },
             lease_owner: "codex".into(),
+            tty: false,
         }
     }
 

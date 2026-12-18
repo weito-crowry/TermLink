@@ -33,6 +33,9 @@ pub enum CoreEvent {
         project_id: String,
         codex_thread_id: String,
         command: String,
+        rewritten_command: String,
+        cwd: String,
+        tty: bool,
     },
     State {
         session_id: String,
@@ -640,6 +643,9 @@ fn map_event(frame: &termlink_core::json::JsonObject) -> Option<CoreEvent> {
             project_id: field_str(frame, "project_id").to_string(),
             codex_thread_id: field_str(frame, "codex_thread_id").to_string(),
             command: field_str(frame, "command").to_string(),
+            rewritten_command: field_str(frame, "rewritten_command").to_string(),
+            cwd: field_str(frame, "cwd").to_string(),
+            tty: matches!(frame.get("tty"), Some(JsonValue::Bool(true))),
         }),
         "lease" => Some(CoreEvent::Lease {
             session_id: field_str(frame, "session_id").to_string(),

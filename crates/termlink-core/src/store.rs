@@ -46,6 +46,9 @@ pub struct HistoryRecord {
     pub shell: String,
     pub cwd_before: String,
     pub command: String,
+    /// Hook-rewritten command for Codex executions (M6); empty
+    /// for manual entries and records written before M6.
+    pub rewritten_command: String,
     pub exit_code: Option<i32>,
     /// `manual`, `codex`, etc.
     pub source: String,
@@ -66,6 +69,10 @@ impl HistoryRecord {
             ("shell", JsonValue::Str(self.shell.clone())),
             ("cwd_before", JsonValue::Str(self.cwd_before.clone())),
             ("command", JsonValue::Str(self.command.clone())),
+            (
+                "rewritten_command",
+                JsonValue::Str(self.rewritten_command.clone()),
+            ),
             (
                 "exit_code",
                 match self.exit_code {
@@ -95,6 +102,11 @@ impl HistoryRecord {
             shell: object.get("shell")?.as_str()?.to_string(),
             cwd_before: object.get("cwd_before")?.as_str()?.to_string(),
             command: object.get("command")?.as_str()?.to_string(),
+            rewritten_command: object
+                .get("rewritten_command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
             exit_code: match object.get("exit_code") {
                 Some(JsonValue::Int(code)) => Some(*code as i32),
                 _ => None,
@@ -794,6 +806,7 @@ mod tests {
             shell: "pwsh".into(),
             cwd_before: "C:\\work".into(),
             command: command.into(),
+            rewritten_command: String::new(),
             exit_code: Some(0),
             source: "manual".into(),
             pinned: false,

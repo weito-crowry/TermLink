@@ -25,6 +25,8 @@ use termlink_terminal::{
 
 use termlink_core::{search_history, DataStore, HistoryRecord, RecordingFilter};
 
+use termlink_proxy::registration::{check, register, unregister, RegistrationOptions};
+
 use crate::core_gui::{CoreCommand, CoreEvent, CoreLink, HeldItem};
 
 /// Shell integration script embedded in the exe (M4); written
@@ -60,6 +62,12 @@ struct Tab {
     state: String,
     exit_code: Option<i64>,
     command: String,
+    /// Hook-rewritten command for Codex tabs (M6 correspondence
+    /// display); empty when unknown.
+    rewritten_command: String,
+    /// Codex TTY-inherited execution (M6): tab and interrupt
+    /// work, output relay and lease input do not.
+    tty: bool,
     backend: Backend,
     commands: Option<Sender<CoreCommand>>,
     last_size: TerminalSize,
@@ -85,6 +93,8 @@ impl Tab {
             state: "running".into(),
             exit_code: None,
             command: String::new(),
+            rewritten_command: String::new(),
+            tty: false,
             backend: Backend::Local(session),
             commands: None,
             last_size: TerminalSize::default(),
@@ -116,6 +126,8 @@ impl Tab {
             state: "running".into(),
             exit_code: None,
             command: String::new(),
+            rewritten_command: String::new(),
+            tty: false,
             backend: Backend::Remote(ViewSession::new(TerminalSize::default())),
             commands: Some(commands),
             last_size: TerminalSize::default(),
@@ -401,6 +413,12 @@ struct App {
     data_dir: Option<PathBuf>,
     local_counter: u64,
     tab_state_loaded: bool,
+    /// Codex hook registration UX state (M6).
+    hook_open: bool,
+    hook_root: String,
+    hook_exe: String,
+    hook_status: Option<String>,
+    hook_message: Option<String>,
 }
 
 struct PendingCreate {
@@ -457,6 +475,11 @@ impl App {
             },
             local_counter: 0,
             tab_state_loaded: false,
+            hook_open: false,
+            hook_root: String::new(),
+            hook_exe: String::new(),
+            hook_status: None,
+            hook_message: None,
         };
         if app.selftest.is_some() {
             app.core_status = "Core 未接続（selftest）".into();
@@ -759,6 +782,11 @@ impl App {
                         tab.state = record.state.as_str().into();
                         tab.exit_code = record.exit_code;
                         tab.command = record.command.clone();
+                        tab.rewritten_command = record.rewritten_command.clone();
+                        tab.tty = record.tty;
+                        if tab.cwd.is_none() && !record.cwd.is_empty() {
+                            tab.cwd = Some(PathBuf::from(&record.cwd));
+                        }
                         tab.lease_owner = record.lease_owner.clone();
                     }
                 }
@@ -781,6 +809,11 @@ impl App {
                         tab.state = record.state.as_str().into();
                         tab.exit_code = record.exit_code;
                         tab.command = record.command.clone();
+                        tab.rewritten_command = record.rewritten_command.clone();
+                        tab.tty = record.tty;
+                        if tab.cwd.is_none() && !record.cwd.is_empty() {
+                            tab.cwd = Some(PathBuf::from(&record.cwd));
+                        }
                         tab.lease_owner = record.lease_owner.clone();
                     }
                     // Automatic tabs never steal focus.
@@ -839,6 +872,9 @@ impl App {
                 project_id,
                 codex_thread_id,
                 command,
+                rewritten_command,
+                cwd,
+                tty,
             } => {
                 if kind != "codex" {
                     return;
@@ -866,7 +902,17 @@ impl App {
                         tab.state = "running".into();
                         tab.exit_code = None;
                         tab.command = command;
-                        let header = format!("\r\n--- Codex: {} ---\r\n", tab.command);
+                        tab.rewritten_command = rewritten_command;
+                        tab.tty = tty;
+                        if !cwd.is_empty() {
+                            tab.cwd = Some(PathBuf::from(&cwd));
+                        }
+                        let mut header = format!("\r\n--- Codex: {} ---\r\n", tab.command);
+                        if tty {
+                            header.push_str(
+                                "TTY経路の実行です。出力は端末へ直接表示され、このタブには中継されません。中断は可能です。\r\n",
+                            );
+                        }
                         if let Backend::Remote(view) = &mut tab.backend {
                             view.feed_text(&header);
                         }
@@ -883,6 +929,17 @@ impl App {
                             commands,
                         );
                         tab.command = command;
+                        tab.rewritten_command = rewritten_command;
+                        tab.tty = tty;
+                        if !cwd.is_empty() {
+                            tab.cwd = Some(PathBuf::from(&cwd));
+                        }
+                        if tty {
+                            tab.summary_pending = Some(
+                                "TTY経路の実行です。出力は端末へ直接表示され、このタブには中継されません。中断は可能です。\r\n"
+                                    .into(),
+                            );
+                        }
                         self.projects[project_index].tabs.push(tab);
                         snapshot_after = true;
                     }
@@ -1676,6 +1733,7 @@ enum MenuAction {
     ScrollTop,
     ScrollBottom,
     About,
+    HookRegistration,
 }
 
 impl App {
@@ -1722,6 +1780,7 @@ impl App {
                 }
             }
             MenuAction::About => self.show_about = true,
+            MenuAction::HookRegistration => self.open_hook_window(),
         }
     }
 
@@ -1827,6 +1886,16 @@ impl App {
                         ui.close();
                     }
                 });
+                ui.menu_button("Codex連携", |ui| {
+                    if ui.button("hook登録・状態").clicked() {
+                        action = Some(MenuAction::HookRegistration);
+                        ui.close();
+                    }
+                    if ui.button("履歴").clicked() {
+                        action = Some(MenuAction::History);
+                        ui.close();
+                    }
+                });
                 ui.menu_button("ヘルプ", |ui| {
                     if ui.button("バージョン情報").clicked() {
                         action = Some(MenuAction::About);
@@ -1895,15 +1964,61 @@ impl App {
         let running = tab.running();
         let lease_owner = tab.lease_owner.clone();
         let held = tab.held.clone();
+        let command = tab.command.clone();
+        let rewritten_command = tab.rewritten_command.clone();
+        let tty = tab.tty;
+        let state = tab.state.clone();
+        let exit_code = tab.exit_code;
         let mut action: Option<CoreCommand> = None;
         let mut interrupt = false;
+        // Original/rewritten correspondence (M6): the approval
+        // target is the rewritten command (P0-09), so both are
+        // shown, original first.
+        if !command.is_empty() {
+            ui.horizontal(|ui| {
+                ui.weak("元コマンド:");
+                ui.label(command.replace(['\r', '\n'], " ⏎ "));
+            });
+        }
+        if !rewritten_command.is_empty() {
+            egui::CollapsingHeader::new("書換後コマンド（承認対象）")
+                .id_salt(("rewritten", &session_id))
+                .show(ui, |ui| {
+                    ui.label(rewritten_command.replace(['\r', '\n'], " ⏎ "));
+                });
+        }
+        if state == "exited_unrecorded" {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "終了通知が記録されていません（Core異常終了の可能性）。終了コードは不明です。",
+            );
+        } else if !running {
+            ui.weak(format!(
+                "状態: {}{}",
+                state,
+                exit_code
+                    .map(|code| format!("（終了コード {code}）"))
+                    .unwrap_or_default()
+            ));
+        }
+        if tty {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "TTY経路: 出力はこのタブに中継されず、操作権による入力もできません。中断は可能です。",
+            );
+        } else if running {
+            ui.weak(
+                "非TTY経路ではCodex側stdinが開始直後にEOFになる場合があります。入力が必要な場合は操作権を取得して送信してください。",
+            );
+        }
         ui.horizontal(|ui| {
             ui.label(if lease_owner == "human" {
                 "操作権: 人間（入力可能）"
             } else {
                 "操作権: Codex"
             });
-            if running && lease_owner != "human" && ui.button("操作権を取得").clicked() {
+            if running && !tty && lease_owner != "human" && ui.button("操作権を取得").clicked()
+            {
                 action = Some(CoreCommand::AcquireLease {
                     session_id: session_id.clone(),
                     confirmed: false,
@@ -1959,9 +2074,257 @@ impl App {
         }
     }
 
+    /// Codex hook registration UX (M6): register/unregister the
+    /// project-local hook definition, show its state, and guide
+    /// the trust step that only the user can grant in Codex.
+    fn open_hook_window(&mut self) {
+        let project = &self.projects[self.active_project];
+        let root = project
+            .tabs
+            .get(project.active_tab)
+            .and_then(|tab| tab.cwd.clone())
+            .or_else(|| project.cwd.clone());
+        if let Some(root) = root {
+            self.hook_root = root.to_string_lossy().to_string();
+        }
+        if self.hook_exe.is_empty() {
+            if let Ok(exe) = std::env::current_exe() {
+                self.hook_exe = exe.to_string_lossy().to_string();
+            }
+        }
+        self.hook_open = true;
+        self.refresh_hook_status();
+    }
+
+    fn hook_registration_options(&self) -> RegistrationOptions {
+        RegistrationOptions {
+            exe_path: PathBuf::from(&self.hook_exe),
+            project_id: self.projects[self.active_project].project_id.clone(),
+            project_root: if self.hook_root.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(self.hook_root.trim()))
+            },
+            data_dir: self.data_dir.clone(),
+            record_body: true,
+        }
+    }
+
+    fn hooks_file_path(&self) -> PathBuf {
+        PathBuf::from(self.hook_root.trim())
+            .join(".codex")
+            .join("hooks.json")
+    }
+
+    fn refresh_hook_status(&mut self) {
+        if self.hook_root.trim().is_empty() {
+            self.hook_status = Some("プロジェクトルートを入力してください。".into());
+            return;
+        }
+        let options = self.hook_registration_options();
+        let report = check(&self.hooks_file_path(), &options);
+        let mut lines: Vec<String> = Vec::new();
+        if report.hooks_file_invalid {
+            lines.push(
+                "既存のhooks.jsonがJSONとして読めません。壊さないため登録・解除は行いません。"
+                    .into(),
+            );
+        } else if !report.hooks_file_exists {
+            lines.push("未登録です（hooks.jsonがありません）。".into());
+        } else if report.pre_registered && report.post_registered {
+            if report.definition_current {
+                lines.push("登録済みで、現在の設定と一致しています。".into());
+            } else {
+                lines.push(
+                    "登録済みですが、現在の設定と定義が異なります。登録を更新した場合は再信頼が必要です。"
+                        .into(),
+                );
+            }
+        } else {
+            lines.push("TermLinkの登録が不完全です。登録し直してください。".into());
+        }
+        if !report.registered_exe_path.is_empty() {
+            lines.push(format!("登録済みexe: {}", report.registered_exe_path));
+        }
+        lines.push(format!(
+            "exe存在: {} / 書換シミュレーション: {}",
+            if report.exe_exists {
+                "あり"
+            } else {
+                "なし"
+            },
+            if report.rewrite_simulation_ok {
+                "正常"
+            } else {
+                "異常"
+            }
+        ));
+        lines.push(
+            "信頼状態はCodex側でのみ確認できます。CLIでこのフォルダを開き、/hooksでPreToolUse/PostToolUseがInstalled 1 / Active 1であることを確認してください。"
+                .into(),
+        );
+        self.hook_status = Some(lines.join("\n"));
+    }
+
+    fn hook_register(&mut self) {
+        let options = self.hook_registration_options();
+        match register(&self.hooks_file_path(), &options) {
+            Ok(_) => {
+                self.hook_message = Some(
+                    "登録しました。次にCodex CLIでこのフォルダを開き、/hooksでPreToolUseとPostToolUseの定義をレビューして信頼してください（両方Installed 1 / Active 1）。定義が変わるたびに再信頼が必要です。"
+                        .into(),
+                );
+            }
+            Err(error) => {
+                self.hook_message = Some(format!("登録できませんでした: {error}"));
+            }
+        }
+        self.refresh_hook_status();
+    }
+
+    fn hook_unregister(&mut self) {
+        match unregister(&self.hooks_file_path()) {
+            Ok(true) => {
+                self.hook_message = Some(
+                    "解除しました。他のhookは残しています。なお、既に開いているCodexスレッドには解除が即時反映されません。新しいスレッドから通常実行に戻ります。"
+                        .into(),
+                );
+            }
+            Ok(false) => {
+                self.hook_message = Some("解除するTermLink登録はありませんでした。".into());
+            }
+            Err(error) => {
+                self.hook_message = Some(format!("解除できませんでした: {error}"));
+            }
+        }
+        self.refresh_hook_status();
+    }
+
+    /// Copy this exe to a stable per-user location so hook
+    /// definitions keep pointing at the same path across
+    /// updates; an unchanged definition keeps its trust.
+    fn hook_copy_stable_exe(&mut self) {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            self.hook_message = Some("LOCALAPPDATAが取得できませんでした。".into());
+            return;
+        };
+        let target = PathBuf::from(local)
+            .join("TermLink")
+            .join("bin")
+            .join("termlink.exe");
+        let current = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                self.hook_message = Some(format!("現在のexeが取得できませんでした: {error}"));
+                return;
+            }
+        };
+        if current == target {
+            self.hook_exe = target.to_string_lossy().to_string();
+            self.hook_message = Some("既に安定配置のexeで起動しています。".into());
+            self.refresh_hook_status();
+            return;
+        }
+        let copied = target
+            .parent()
+            .map(|parent| std::fs::create_dir_all(parent))
+            .transpose()
+            .and_then(|_| std::fs::copy(&current, &target));
+        match copied {
+            Ok(_) => {
+                self.hook_exe = target.to_string_lossy().to_string();
+                self.hook_message = Some(
+                    "安定配置へコピーしました。登録先exeが変わるため、登録更新と再信頼が必要です。次回以降の更新でも同じパスへ上書きコピーすれば、定義が変わらない限り再信頼は不要です。"
+                        .into(),
+                );
+            }
+            Err(error) => {
+                self.hook_message = Some(format!(
+                    "安定配置へコピーできませんでした（実行中でロックされている可能性があります）: {error}"
+                ));
+            }
+        }
+        self.refresh_hook_status();
+    }
+
+    fn hook_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut do_register = false;
+        let mut do_unregister = false;
+        let mut do_check = false;
+        let mut do_copy = false;
+        let project_name = self.projects[self.active_project].name.clone();
+        egui::Window::new("Codex連携: hook登録・状態")
+            .open(&mut open)
+            .default_width(640.0)
+            .show(ctx, |ui| {
+                ui.label(format!("プロジェクト: {project_name}"));
+                ui.horizontal(|ui| {
+                    ui.label("プロジェクトルート:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.hook_root)
+                            .desired_width(420.0)
+                            .hint_text("Codexで開くフォルダ"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("登録先exe:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.hook_exe).desired_width(420.0),
+                    );
+                });
+                ui.weak(format!(
+                    "hooksファイル: {}",
+                    self.hooks_file_path().display()
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("登録 / 更新").clicked() {
+                        do_register = true;
+                    }
+                    if ui.button("解除").clicked() {
+                        do_unregister = true;
+                    }
+                    if ui.button("状態確認").clicked() {
+                        do_check = true;
+                    }
+                    if ui.button("安定配置へコピーして使う").clicked() {
+                        do_copy = true;
+                    }
+                });
+                if let Some(status) = &self.hook_status {
+                    ui.separator();
+                    ui.label(status.clone());
+                }
+                if let Some(message) = &self.hook_message {
+                    ui.separator();
+                    ui.label(message.clone());
+                }
+                ui.separator();
+                ui.weak(
+                    "既存の他のhookは壊さずにマージします。exeの場所・プロジェクト・データ保存先が変わると定義が変わり、再信頼が必要です。同じパスへの上書き更新では、定義が変わらない限り再信頼は不要です。",
+                );
+            });
+        self.hook_open = open;
+        if do_register {
+            self.hook_register();
+        }
+        if do_unregister {
+            self.hook_unregister();
+        }
+        if do_check {
+            self.refresh_hook_status();
+        }
+        if do_copy {
+            self.hook_copy_stable_exe();
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.history_open {
             self.history_window(ctx);
+        }
+        if self.hook_open {
+            self.hook_window(ctx);
         }
 
         if let Some(session_id) = self.pending_interrupt.clone() {
@@ -2165,6 +2528,15 @@ impl App {
                                     .collect();
                                 ui.label(command);
                             });
+                            if !record.rewritten_command.is_empty() {
+                                egui::CollapsingHeader::new("書換後コマンド（承認対象）")
+                                    .id_salt(("history-rewritten", &record.id))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            record.rewritten_command.replace(['\r', '\n'], " ⏎ "),
+                                        );
+                                    });
+                            }
                             ui.horizontal(|ui| {
                                 ui.weak(format!(
                                     "{} / {} / 終了コード {}",
@@ -2381,7 +2753,9 @@ impl eframe::App for App {
             for index in 0..project.tabs.len() {
                 let tab = &project.tabs[index];
                 let exited = !tab.running();
-                let title = if exited {
+                let title = if tab.state == "exited_unrecorded" {
+                    format!("{} (終了通知なし)", tab.title)
+                } else if exited {
                     format!("{} (終了)", tab.title)
                 } else {
                     tab.title.clone()

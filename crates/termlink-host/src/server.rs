@@ -103,6 +103,10 @@ struct LiveSession {
     /// bytes already consumed and a trailing partial line.
     history_offset: u64,
     history_partial: String,
+    /// Codex TTY-inherited execution (M6): registered for the
+    /// automatic tab and interrupt, but stdio is inherited by
+    /// the child, so lease input cannot be injected.
+    tty: bool,
 }
 
 impl LiveSession {
@@ -121,6 +125,7 @@ impl LiveSession {
             interactive,
             history_offset: 0,
             history_partial: String::new(),
+            tty: false,
         }
     }
 
@@ -272,6 +277,12 @@ fn registered_event(record: &SessionRecord) -> EventFrame {
             str_value(record.codex_thread_id.clone()),
         ),
         ("command".into(), str_value(record.command.clone())),
+        (
+            "rewritten_command".into(),
+            str_value(record.rewritten_command.clone()),
+        ),
+        ("cwd".into(), str_value(record.cwd.clone())),
+        ("tty".into(), JsonValue::Bool(record.tty)),
         // Automatic tabs must not steal focus (review 1788
         // finding 5); the flag makes that contract explicit for
         // GUI implementations.
@@ -717,6 +728,7 @@ fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<Event
             finished_ms: 0,
             exit_code: None,
             lease_owner: "human".into(),
+            tty: false,
         });
         state.sessions.insert(
             session_id.clone(),
@@ -986,6 +998,7 @@ fn register_codex_session(state: &SharedState, frame: &JsonObject) -> Result<Eve
         finished_ms: 0,
         exit_code: None,
         lease_owner: "codex".into(),
+        tty: matches!(frame.get("tty"), Some(JsonValue::Bool(true))),
     });
     let record = state
         .ledger
@@ -1007,6 +1020,7 @@ fn register_codex_session(state: &SharedState, frame: &JsonObject) -> Result<Eve
                 looks_interactive(command),
             );
             live.token = Some(token.clone());
+            live.tty = matches!(frame.get("tty"), Some(JsonValue::Bool(true)));
             live
         })),
     );
@@ -1096,6 +1110,7 @@ fn finish_session(state: &SharedState, frame: &JsonObject) -> Result<EventFrame,
                 shell: "pwsh".into(),
                 cwd_before: record.cwd.clone(),
                 command: record.command.clone(),
+                rewritten_command: record.rewritten_command.clone(),
                 exit_code: exit_code.map(|code| code as i32),
                 source: "codex".into(),
                 pinned: false,
@@ -1244,6 +1259,12 @@ fn acquire_lease(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, 
     let mut live = live.lock().unwrap();
     if live.kind != SessionKind::Codex {
         return Err("lease applies to codex sessions".into());
+    }
+    if live.tty {
+        // TTY-inherited stdio cannot receive injected input;
+        // refusing here keeps the GUI from offering a lease
+        // that would silently do nothing (M6).
+        return Err("tty session does not support lease input".into());
     }
     if live.interactive && !confirmed {
         return Ok(vec![
@@ -1425,6 +1446,9 @@ fn input(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> 
             Ok(Vec::new())
         }
         SessionKind::Codex => {
+            if live.tty {
+                return Err("tty session does not support lease input".into());
+            }
             if live.lease_owner != "human" {
                 return Err("input lease is not held by human".into());
             }

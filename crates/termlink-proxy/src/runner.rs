@@ -20,6 +20,11 @@
 //!   real terminal, stdio is inherited instead of piped so
 //!   interactive input keeps working; chunk recording is skipped
 //!   in that case (observation metadata is still recorded).
+//! - TTY-inherited runs still register with Core (M6) so the
+//!   automatic tab, exit notification and GUI interrupt work;
+//!   output cannot be relayed to the tab and lease input cannot
+//!   be injected through inherited stdio, which Core and the GUI
+//!   surface explicitly instead of pretending otherwise.
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -61,6 +66,9 @@ pub struct ProxyOptions {
     pub core_pipe: Option<String>,
     /// Codex thread identity for tab aggregation, when known.
     pub codex_thread_id: String,
+    /// Hook-rewritten command for original/rewritten display
+    /// correspondence (M6). Empty when unknown (manual runs).
+    pub rewritten_command: String,
 }
 
 impl ProxyOptions {
@@ -77,6 +85,7 @@ impl ProxyOptions {
             relay_stdin: true,
             core_pipe: None,
             codex_thread_id: String::new(),
+            rewritten_command: String::new(),
         }
     }
 }
@@ -147,29 +156,29 @@ pub fn run_proxy(options: &ProxyOptions) -> ProxyOutcome {
 
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     // Register with Core before spawning so the automatic tab
-    // exists from the first output. TTY-inherited runs skip the
-    // link (no chunk relay to display; metadata still records).
-    // Failure degrades to file observation and never delays the
-    // command beyond the bounded connect attempt.
-    let (core_link, control_receiver) = if tty {
-        (None, None)
-    } else {
-        match &options.core_pipe {
-            Some(pipe_name) => {
-                let info = RegisterInfo {
-                    project_id: options.project_id.clone(),
-                    cwd: cwd_string.clone(),
-                    command: options.command.clone(),
-                    execution_id: options.execution_id.clone(),
-                    codex_thread_id: options.codex_thread_id.clone(),
-                };
-                match CoreLink::connect(pipe_name, &info) {
-                    Some((link, receiver)) => (Some(Arc::new(link)), Some(receiver)),
-                    None => (None, None),
-                }
+    // exists from the first output. TTY-inherited runs register
+    // too (M6): the tab, exit notification and GUI interrupt
+    // work, while output relay and lease input stay unavailable
+    // through inherited stdio. Failure degrades to file
+    // observation and never delays the command beyond the
+    // bounded connect attempt.
+    let (core_link, control_receiver) = match &options.core_pipe {
+        Some(pipe_name) => {
+            let info = RegisterInfo {
+                project_id: options.project_id.clone(),
+                cwd: cwd_string.clone(),
+                command: options.command.clone(),
+                rewritten_command: options.rewritten_command.clone(),
+                execution_id: options.execution_id.clone(),
+                codex_thread_id: options.codex_thread_id.clone(),
+                tty,
+            };
+            match CoreLink::connect(pipe_name, &info) {
+                Some((link, receiver)) => (Some(Arc::new(link)), Some(receiver)),
+                None => (None, None),
             }
-            None => (None, None),
         }
+        None => (None, None),
     };
     let core_connected = core_link.is_some();
     let effective = format!("{UTF8_PREFIX}{}", options.command);

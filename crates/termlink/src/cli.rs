@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use termlink_proxy::hook::{run_post, run_pre, HookOptions};
+use termlink_proxy::hook::{rewrite_command, run_post, run_pre, HookOptions};
 use termlink_proxy::registration::{check, register, unregister, RegistrationOptions};
 use termlink_proxy::runner::{run_proxy, ProxyOptions};
 
@@ -132,6 +132,22 @@ pub fn run_proxy_role(args: &[String]) -> i32 {
         .flag("--codex-thread-id")
         .or_else(|| std::env::var("CODEX_THREAD_ID").ok())
         .unwrap_or_default();
+    // Reconstruct the hook-rewritten command from the arguments
+    // the hook actually passed (M6), so the ledger can show the
+    // original/rewritten correspondence without changing the
+    // trusted hook definition. Only flags present on this
+    // command line are reproduced.
+    options.rewritten_command = rewrite_command(
+        &options.command,
+        &options.execution_id,
+        &HookOptions {
+            exe_path: exe_path(&args),
+            project_id: options.project_id.clone(),
+            project_root: None,
+            data_dir: args.flag("--data-dir").map(PathBuf::from),
+            record_body: options.record_body,
+        },
+    );
     let outcome = run_proxy(&options);
     outcome.exit_code
 }

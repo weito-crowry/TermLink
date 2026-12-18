@@ -64,8 +64,16 @@ pub struct RegisterInfo {
     pub project_id: String,
     pub cwd: String,
     pub command: String,
+    /// Hook-rewritten command (M6), reconstructed by the proxy
+    /// role from its own arguments so the trusted hook
+    /// definition does not change.
+    pub rewritten_command: String,
     pub execution_id: String,
     pub codex_thread_id: String,
+    /// TTY-inherited execution: registered for the automatic
+    /// tab and interrupt; output is not relayed and lease
+    /// input is unavailable (M6).
+    pub tty: bool,
 }
 
 enum Message {
@@ -107,6 +115,11 @@ impl CoreLink {
                     ("project_id", str_value(info.project_id.clone())),
                     ("cwd", str_value(info.cwd.clone())),
                     ("command", str_value(info.command.clone())),
+                    (
+                        "rewritten_command",
+                        str_value(info.rewritten_command.clone()),
+                    ),
+                    ("tty", JsonValue::Bool(info.tty)),
                     ("execution_id", str_value(info.execution_id.clone())),
                     ("codex_thread_id", str_value(info.codex_thread_id.clone())),
                     ("cols", JsonValue::Int(80)),

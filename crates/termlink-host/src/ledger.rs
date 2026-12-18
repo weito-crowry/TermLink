@@ -90,6 +90,11 @@ pub struct SessionRecord {
     /// Lease transitions themselves are N4; the field lives here so
     /// the ledger shape is stable.
     pub lease_owner: String,
+    /// True for Codex TTY-inherited executions (M6): registered
+    /// with Core for the automatic tab and interrupt, but output
+    /// goes straight to the terminal and lease input cannot be
+    /// injected through the inherited stdio.
+    pub tty: bool,
 }
 
 impl SessionRecord {
@@ -119,6 +124,7 @@ impl SessionRecord {
                     .unwrap_or(JsonValue::Null),
             ),
             ("lease_owner", JsonValue::Str(self.lease_owner.clone())),
+            ("tty", JsonValue::Bool(self.tty)),
         ])
     }
 
@@ -151,6 +157,7 @@ impl SessionRecord {
             finished_ms: get_int("finished_ms"),
             exit_code: object.get("exit_code").and_then(|value| value.as_int()),
             lease_owner: get_str("lease_owner"),
+            tty: matches!(object.get("tty"), Some(JsonValue::Bool(true))),
         })
     }
 }
@@ -246,6 +253,7 @@ mod tests {
             finished_ms: 0,
             exit_code: None,
             lease_owner: "codex".into(),
+            tty: true,
         }
     }
 

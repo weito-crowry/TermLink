@@ -74,6 +74,8 @@ fn proxy_registers_streams_and_finishes() {
     proxy_options.relay_stdin = false;
     proxy_options.core_pipe = Some(pipe_name.clone());
     proxy_options.codex_thread_id = "thread-n2".into();
+    proxy_options.rewritten_command =
+        "termlink proxy --execution-id exec-n2-stream --command marker; exit $LASTEXITCODE".into();
     let outcome = run_proxy(&proxy_options);
     assert_eq!(outcome.exit_code, 3);
     assert!(outcome.core_connected, "proxy should register with Core");
@@ -87,6 +89,25 @@ fn proxy_registers_streams_and_finishes() {
     assert!(sessions.contains("\"exit_code\":3"), "{sessions}");
     assert!(tabs.contains("thread-n2"), "{tabs}");
     assert!(tabs.contains("\"kind\":\"codex\""), "{tabs}");
+    // M6: original/rewritten correspondence reaches the ledger
+    // and the unified history.
+    assert!(sessions.contains("rewritten_command"), "{sessions}");
+    assert!(sessions.contains("proxy --execution-id"), "{sessions}");
+    let history = gui
+        .request(
+            "list_history",
+            &[
+                ("query", str_value("n2-marker-456")),
+                ("source", str_value("codex")),
+                ("limit", int_value(10)),
+            ],
+        )
+        .expect("history");
+    let history_jsonl = field_str(&history, "history_jsonl");
+    assert!(
+        history_jsonl.contains("rewritten_command"),
+        "{history_jsonl}"
+    );
 
     // Mid-join snapshot shows the streamed output.
     let session_id = sessions
