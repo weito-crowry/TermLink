@@ -2,8 +2,20 @@
 //!
 //! This crate owns configuration, history, observation and log-policy
 //! types shared by the GUI, the command proxy and the hook handler.
-//! M0 only establishes the crate boundary and the log-policy defaults
-//! from the design document; persistence arrives in M1.
+//! M1 adds the on-disk data foundation: per-writer history segments,
+//! per-execution observation and chunk files, a bounded non-blocking
+//! chunk recording queue, retention cleanup and recording exclusion.
+//! See `store` for the multi-writer concurrency decision.
+
+pub mod chunk_queue;
+pub mod json;
+pub mod store;
+
+pub use chunk_queue::{ChunkQueue, ChunkQueueConfig, ChunkQueueStats};
+pub use store::{
+    atomic_write, ChunkRecord, DataStore, HistoryRead, HistoryRecord, ObservationEvent,
+    RecordingFilter,
+};
 
 /// How command output bodies are recorded.
 ///
