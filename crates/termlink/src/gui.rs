@@ -37,6 +37,20 @@ const PWSH_INIT: &str = include_str!("../../../shell/pwsh-init.ps1");
 
 /// Warning text colour readable on both UI themes (plain
 /// yellow is unreadable on the light theme).
+/// Explicit high-contrast text colour for the Codex tab
+/// metadata bar, which is painted on a themed panel over the
+/// dark terminal backdrop. Theme weak/default colours were
+/// unreadable there in the light theme.
+fn metadata_text_color(dark_mode: bool) -> egui::Color32 {
+    if dark_mode {
+        egui::Color32::from_rgb(0xf2, 0xf2, 0xf2)
+    } else {
+        egui::Color32::from_rgb(0x11, 0x11, 0x11)
+    }
+}
+
+/// Warning text colour readable on both UI themes (plain
+/// yellow is unreadable on the light theme).
 fn warning_color(ui: &egui::Ui) -> egui::Color32 {
     if ui.visuals().dark_mode {
         egui::Color32::YELLOW
@@ -457,6 +471,9 @@ struct App {
     history_filter_substrings: String,
     history_corrupt: i64,
     history_target: String,
+    /// History re-run waiting for a just-requested human tab
+    /// to be created by Core; executed in that new tab.
+    pending_rerun: Option<HistoryRecord>,
     data_dir: Option<PathBuf>,
     local_counter: u64,
     tab_state_loaded: bool,
@@ -523,6 +540,7 @@ impl App {
             history_filter_substrings: String::new(),
             history_corrupt: 0,
             history_target: String::new(),
+            pending_rerun: None,
             data_dir: if is_selftest {
                 Some(std::env::temp_dir().join(format!("termlink-selftest-{}", std::process::id())))
             } else {
@@ -1282,6 +1300,13 @@ impl App {
                         project.active_tab = project.tabs.len() - 1;
                     }
                     self.request_snapshot(&session_id);
+                    if pending.focus {
+                        if let Some(record) = self.pending_rerun.take() {
+                            self.active_project = pending.project_index;
+                            self.history_target = format!("human:{session_id}");
+                            self.history_rerun(&record);
+                        }
+                    }
                 }
             }
             CoreEvent::History {
@@ -1305,10 +1330,18 @@ impl App {
                 if let Some(pending) = self.pending_creates.remove(&request_id) {
                     let project_id = self.projects[pending.project_index].project_id.clone();
                     if let Some(tab) = self.spawn_local_tab(pending.cwd, &project_id) {
+                        let fallback_key = Self::tab_key(&tab);
                         let project = &mut self.projects[pending.project_index];
                         project.tabs.push(tab);
                         if pending.focus {
                             project.active_tab = project.tabs.len() - 1;
+                        }
+                        if pending.focus {
+                            if let Some(record) = self.pending_rerun.take() {
+                                self.active_project = pending.project_index;
+                                self.history_target = fallback_key;
+                                self.history_rerun(&record);
+                            }
                         }
                     }
                 }
@@ -1469,6 +1502,20 @@ impl App {
     }
 
     fn open_history(&mut self) {
+        // Default the re-run target to the tab that is active
+        // right now, every time the history opens. Keeping a
+        // target chosen in an earlier history session silently
+        // re-runs in that old tab (labels are identical pwsh
+        // tabs), so the tab the user just opened appears to
+        // vanish when selection jumps back to the old tab
+        // (2026-12-19 real-device feedback).
+        self.history_target = self
+            .projects
+            .get(self.active_project)
+            .and_then(|project| project.tabs.get(project.active_tab))
+            .filter(|tab| tab.kind == TabKind::Human && tab.running())
+            .map(Self::tab_key)
+            .unwrap_or_default();
         self.history_open = true;
         self.refresh_history();
     }
@@ -1608,11 +1655,32 @@ impl App {
     fn history_targets(&self) -> Vec<(String, String)> {
         let mut targets = Vec::new();
         for project in self.projects.iter() {
-            for tab in project.tabs.iter() {
+            for (index, tab) in project.tabs.iter().enumerate() {
                 if tab.kind == TabKind::Human && tab.running() {
                     let key = Self::tab_key(tab);
                     if !key.is_empty() {
-                        targets.push((key, format!("{} / {}", project.name, tab.title)));
+                        // Human tabs all read "pwsh"; include the
+                        // position and a short session suffix so
+                        // the chosen target is identifiable.
+                        let suffix = tab
+                            .session_id
+                            .as_deref()
+                            .map(|id| {
+                                let tail: String = id
+                                    .chars()
+                                    .rev()
+                                    .take(4)
+                                    .collect::<String>()
+                                    .chars()
+                                    .rev()
+                                    .collect();
+                                format!(" …{tail}")
+                            })
+                            .unwrap_or_default();
+                        targets.push((
+                            key,
+                            format!("{} / {} #{}{}", project.name, tab.title, index + 1, suffix),
+                        ));
                     }
                 }
             }
@@ -1632,6 +1700,37 @@ impl App {
         None
     }
 
+    /// Resolve which tab a history re-run goes to: an explicit
+    /// valid choice wins, then the active tab, then the first
+    /// human tab. Pure for regression tests.
+    fn resolve_history_target(
+        target_keys: &[String],
+        chosen: &str,
+        active_key: &str,
+    ) -> Option<String> {
+        if target_keys.iter().any(|key| key == chosen) {
+            Some(chosen.to_string())
+        } else if target_keys.iter().any(|key| key == active_key) {
+            Some(active_key.to_string())
+        } else {
+            target_keys.first().cloned()
+        }
+    }
+
+    /// A re-run clicked while a focused new tab is still being
+    /// created must wait for that tab instead of falling back
+    /// to an older tab, unless the user explicitly chose a
+    /// different existing target.
+    fn should_queue_rerun(
+        pending_focus_create: bool,
+        target_keys: &[String],
+        chosen: &str,
+        active_key: &str,
+    ) -> bool {
+        pending_focus_create
+            && !(target_keys.iter().any(|key| key == chosen) && chosen != active_key)
+    }
+
     /// Explicit re-run: move to the recorded cwd, then send the
     /// command. Multi-line commands go through bracketed paste
     /// when available so they arrive as one edit buffer, then
@@ -1641,22 +1740,31 @@ impl App {
         // the one that both receives the command and becomes the
         // visible tab; re-running never opens a new tab.
         let targets = self.history_targets();
+        let target_keys: Vec<String> = targets.iter().map(|(key, _)| key.clone()).collect();
         let active_key = self
             .projects
             .get(self.active_project)
             .and_then(|project| project.tabs.get(project.active_tab))
             .map(Self::tab_key)
             .unwrap_or_default();
-        let key = if targets.iter().any(|(key, _)| *key == self.history_target) {
-            self.history_target.clone()
-        } else if targets.iter().any(|(key, _)| *key == active_key) {
-            active_key
-        } else {
-            targets
-                .first()
-                .map(|(key, _)| key.clone())
-                .unwrap_or_default()
-        };
+        // New tab just requested but not yet created by Core:
+        // it is not in the target list yet, so falling back
+        // would run in an older tab and move selection away
+        // from the new tab. Queue and run in the new tab.
+        let pending_focus_create = self.pending_creates.values().any(|pending| pending.focus);
+        if Self::should_queue_rerun(
+            pending_focus_create,
+            &target_keys,
+            &self.history_target,
+            &active_key,
+        ) {
+            self.pending_rerun = Some(record.clone());
+            self.history_open = false;
+            self.notice = Some("新しいタブの作成後に履歴から再実行します".into());
+            return;
+        }
+        let key = Self::resolve_history_target(&target_keys, &self.history_target, &active_key)
+            .unwrap_or_default();
         let Some((project_index, tab_index)) = self.find_tab_position(&key) else {
             self.notice = Some("再実行先の人間用タブがありません".into());
             return;
@@ -1689,6 +1797,7 @@ impl App {
                 tab.write_str("\r");
             }
         }
+        self.history_target = key;
         self.history_open = false;
         self.notice = Some("履歴から再実行しました".into());
     }
@@ -2214,116 +2323,124 @@ impl App {
         let exit_code = tab.exit_code;
         let mut action: Option<CoreCommand> = None;
         let mut interrupt = false;
-        // Original/rewritten correspondence (M6): the approval
-        // target is the rewritten command (P0-09), so both are
-        // shown, original first.
-        if !command.is_empty() {
+        // The control bar sits on the dark terminal backdrop,
+        // not on a themed panel: with the light UI theme the
+        // default text colour is dark and the metadata was
+        // unreadable on black (2026-12-19 feedback, still NG
+        // after switching weak -> label). Paint an explicit
+        // themed panel behind it and force a high-contrast
+        // text colour instead of relying on theme defaults.
+        let panel_fill = ui.visuals().panel_fill;
+        let text_color = metadata_text_color(ui.visuals().dark_mode);
+        egui::Frame::new()
+            .fill(panel_fill)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.style_mut().visuals.override_text_color = Some(text_color);
+            // Original/rewritten correspondence (M6): the approval
+            // target is the rewritten command (P0-09), so both are
+            // shown, original first.
+            if !command.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.strong("元コマンド:");
+                    ui.label(command.replace(['\r', '\n'], " ⏎ "));
+                });
+            }
+            if !rewritten_command.is_empty() {
+                ui.horizontal(|ui| {
+                    egui::CollapsingHeader::new("書換後コマンド（承認対象）")
+                        .id_salt(("rewritten", &session_id))
+                        .show(ui, |ui| {
+                            ui.label(rewritten_command.replace(['\r', '\n'], " ⏎ "));
+                        });
+                });
+            }
+            if state == "exited_unrecorded" {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        warning_color(ui),
+                        "終了通知が記録されていません（Core異常終了の可能性）。終了コードは不明です。",
+                    );
+                });
+            } else if !running {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "状態: {}{}",
+                        state,
+                        exit_code
+                            .map(|code| format!("（終了コード {code}）"))
+                            .unwrap_or_default()
+                    ));
+                });
+            }
+            if tty {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        warning_color(ui),
+                        "TTY経路: 出力はこのタブに中継されず、操作権による入力もできません。中断は可能です。",
+                    );
+                });
+            } else if running {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        "非TTY経路ではCodex側stdinが開始直後にEOFになる場合があります。入力が必要な場合は操作権を取得して送信してください。",
+                    );
+                });
+            }
             ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.strong("元コマンド:");
-                ui.label(command.replace(['\r', '\n'], " ⏎ "));
-            });
-        }
-        if !rewritten_command.is_empty() {
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                egui::CollapsingHeader::new("書換後コマンド（承認対象）")
-                    .id_salt(("rewritten", &session_id))
-                    .show(ui, |ui| {
-                        ui.label(rewritten_command.replace(['\r', '\n'], " ⏎ "));
+                ui.label(if lease_owner == "human" {
+                    "操作権: 人間（入力可能）"
+                } else {
+                    "操作権: Codex"
+                });
+                if running && !tty && lease_owner != "human" && ui.button("操作権を取得").clicked()
+                {
+                    action = Some(CoreCommand::AcquireLease {
+                        session_id: session_id.clone(),
+                        confirmed: false,
                     });
+                }
+                if lease_owner == "human" && ui.button("操作権を返却").clicked() {
+                    action = Some(CoreCommand::ReleaseLease {
+                        session_id: session_id.clone(),
+                    });
+                }
+                if running && ui.button("中断").clicked() {
+                    interrupt = true;
+                }
+                if !held.is_empty() {
+                    ui.label(format!("保留中のCodex入力 {}件", held.len()));
+                }
             });
-        }
-        if state == "exited_unrecorded" {
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.colored_label(
-                    warning_color(ui),
-                    "終了通知が記録されていません（Core異常終了の可能性）。終了コードは不明です。",
-                );
-            });
-        } else if !running {
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.label(format!(
-                    "状態: {}{}",
-                    state,
-                    exit_code
-                        .map(|code| format!("（終了コード {code}）"))
-                        .unwrap_or_default()
-                ));
-            });
-        }
-        if tty {
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.colored_label(
-                    warning_color(ui),
-                    "TTY経路: 出力はこのタブに中継されず、操作権による入力もできません。中断は可能です。",
-                );
-            });
-        } else if running {
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.label(
-                    "非TTY経路ではCodex側stdinが開始直後にEOFになる場合があります。入力が必要な場合は操作権を取得して送信してください。",
-                );
-            });
-        }
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.label(if lease_owner == "human" {
-                "操作権: 人間（入力可能）"
-            } else {
-                "操作権: Codex"
-            });
-            if running && !tty && lease_owner != "human" && ui.button("操作権を取得").clicked()
-            {
-                action = Some(CoreCommand::AcquireLease {
-                    session_id: session_id.clone(),
-                    confirmed: false,
-                });
-            }
-            if lease_owner == "human" && ui.button("操作権を返却").clicked() {
-                action = Some(CoreCommand::ReleaseLease {
-                    session_id: session_id.clone(),
-                });
-            }
-            if running && ui.button("中断").clicked() {
-                interrupt = true;
-            }
-            if !held.is_empty() {
-                ui.label(format!("保留中のCodex入力 {}件", held.len()));
-            }
-        });
-        for item in &held {
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "#{} 世代{} {}",
-                    item.id,
-                    item.epoch,
-                    if item.eof {
-                        "EOF".to_string()
-                    } else {
-                        item.preview.clone()
+            for item in &held {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "#{} 世代{} {}",
+                        item.id,
+                        item.epoch,
+                        if item.eof {
+                            "EOF".to_string()
+                        } else {
+                            item.preview.clone()
+                        }
+                    ));
+                    if ui.button("送信").clicked() {
+                        action = Some(CoreCommand::HeldDecide {
+                            session_id: session_id.clone(),
+                            held_id: item.id,
+                            send: true,
+                        });
                     }
-                ));
-                if ui.button("送信").clicked() {
-                    action = Some(CoreCommand::HeldDecide {
-                        session_id: session_id.clone(),
-                        held_id: item.id,
-                        send: true,
-                    });
-                }
-                if ui.button("破棄").clicked() {
-                    action = Some(CoreCommand::HeldDecide {
-                        session_id: session_id.clone(),
-                        held_id: item.id,
-                        send: false,
-                    });
-                }
+                    if ui.button("破棄").clicked() {
+                        action = Some(CoreCommand::HeldDecide {
+                            session_id: session_id.clone(),
+                            held_id: item.id,
+                            send: false,
+                        });
+                    }
+                });
+            }
             });
-        }
         if interrupt {
             if self.settings.interrupt_confirm {
                 self.pending_interrupt = Some(session_id);
@@ -3873,5 +3990,61 @@ impl App {
         // Exit explicitly: closing the viewport alone can leave the
         // process alive, and the selftest must not leave a window.
         std::process::exit(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn history_target_prefers_explicit_then_active_then_first() {
+        let targets = keys(&["human:a", "human:b", "human:c"]);
+        assert_eq!(
+            App::resolve_history_target(&targets, "human:c", "human:b"),
+            Some("human:c".into())
+        );
+        // Stale/invalid choice falls back to the active tab,
+        // never silently to the first tab.
+        assert_eq!(
+            App::resolve_history_target(&targets, "human:gone", "human:b"),
+            Some("human:b".into())
+        );
+        assert_eq!(
+            App::resolve_history_target(&targets, "", ""),
+            Some("human:a".into())
+        );
+        assert_eq!(App::resolve_history_target(&[], "", ""), None);
+    }
+
+    #[test]
+    fn rerun_queues_for_pending_new_tab() {
+        let targets = keys(&["human:a", "human:b"]);
+        // New tab requested (focus) but not created yet, and no
+        // explicit different target: queue for the new tab.
+        assert!(App::should_queue_rerun(true, &targets, "", "human:b"));
+        assert!(App::should_queue_rerun(
+            true, &targets, "human:b", "human:b"
+        ));
+        // Explicit different existing target runs there now.
+        assert!(!App::should_queue_rerun(
+            true, &targets, "human:a", "human:b"
+        ));
+        // No pending create: never queue.
+        assert!(!App::should_queue_rerun(false, &targets, "", "human:b"));
+    }
+
+    #[test]
+    fn metadata_text_is_high_contrast_on_both_themes() {
+        // Luminance distance from the panel extremes must be
+        // large; weak theme colours failed this in practice.
+        let dark = metadata_text_color(true);
+        assert!(dark.r() > 0xe0 && dark.g() > 0xe0 && dark.b() > 0xe0);
+        let light = metadata_text_color(false);
+        assert!(light.r() < 0x30 && light.g() < 0x30 && light.b() < 0x30);
     }
 }
