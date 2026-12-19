@@ -535,6 +535,53 @@ pub fn run(options: GuiOptions) -> Result<(), String> {
     .map_err(|e| format!("eframe: {e}"))
 }
 
+/// Which keyboard-owning UI surfaces are currently open.
+/// Pure data so the routing decision is unit-testable.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct UiInputBlock {
+    rename: bool,
+    search: bool,
+    history: bool,
+    settings: bool,
+    hook: bool,
+    interrupt_confirm: bool,
+    lease_confirm: bool,
+    paste_confirm: bool,
+    about: bool,
+}
+
+impl UiInputBlock {
+    fn blocks_terminal_keyboard(&self) -> bool {
+        self.rename
+            || self.search
+            || self.history
+            || self.settings
+            || self.hook
+            || self.interrupt_confirm
+            || self.lease_confirm
+            || self.paste_confirm
+            || self.about
+    }
+
+    /// Modal surfaces block terminal mouse input too; the
+    /// search bar does not.
+    fn blocks_terminal_mouse(&self) -> bool {
+        self.blocks_terminal_keyboard() && !self.search_only()
+    }
+
+    fn search_only(&self) -> bool {
+        self.search
+            && !self.rename
+            && !self.history
+            && !self.settings
+            && !self.hook
+            && !self.interrupt_confirm
+            && !self.lease_confirm
+            && !self.paste_confirm
+            && !self.about
+    }
+}
+
 struct App {
     ctx: egui::Context,
     projects: Vec<Project>,
@@ -1883,6 +1930,9 @@ impl App {
                     }
                 });
             });
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
         if cancel || !open {
             self.rename_tab = None;
         } else if confirm {
@@ -2385,17 +2435,62 @@ impl App {
             .unwrap_or(false)
     }
 
+    /// UI surfaces that own the keyboard while visible. While
+    /// any of them is open, no key/text/IME/paste event may
+    /// reach the terminal behind them (2026-12-19 feedback:
+    /// typing in the tab-rename dialog also typed into the
+    /// terminal, because only search/history/settings were
+    /// guarded, and only for plain text).
+    fn ui_input_block(&self) -> UiInputBlock {
+        UiInputBlock {
+            rename: self.rename_tab.is_some(),
+            search: self.search_open,
+            history: self.history_open,
+            settings: self.settings_open,
+            hook: self.hook_open,
+            interrupt_confirm: self.pending_interrupt.is_some(),
+            lease_confirm: self.pending_lease_confirm.is_some(),
+            paste_confirm: self.pending_paste.is_some(),
+            about: self.show_about,
+        }
+    }
+
     fn handle_input(&mut self, ctx: &egui::Context) {
         if self.selftest.is_some() {
             return;
         }
         let events = ctx.input(|input| input.events.clone());
+        let block = self.ui_input_block();
+        if block.blocks_terminal_keyboard() {
+            // The open surface owns the keyboard: drop every
+            // event here so nothing leaks to the human tab or
+            // the Codex stdin/lease path behind it. The search
+            // bar alone keeps its Escape / Ctrl+Shift+F close.
+            self.ime_preedit.clear();
+            if block.search_only() {
+                for event in &events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        let toggle = *key == egui::Key::F
+                            && modifiers.ctrl
+                            && modifiers.shift
+                            && !modifiers.alt;
+                        if *key == egui::Key::Escape || toggle {
+                            self.search_open = false;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         for event in events {
             match event {
                 egui::Event::Text(text) => {
-                    if self.search_open || self.history_open || self.settings_open {
-                        continue;
-                    }
                     if self.active_tab_is_codex() && !self.active_tab_human_lease() {
                         self.notice = Some("Codexタブへの入力は操作権の取得が必要です".into());
                         continue;
@@ -2415,18 +2510,14 @@ impl App {
                 }
                 egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
                     self.ime_preedit.clear();
-                    if !self.search_open {
-                        if let Some(session) = self.active_tab_mut() {
-                            session.scroll_bottom();
-                            session.clear_selection();
-                            session.write_str(&text);
-                        }
+                    if let Some(session) = self.active_tab_mut() {
+                        session.scroll_bottom();
+                        session.clear_selection();
+                        session.write_str(&text);
                     }
                 }
                 egui::Event::Paste(text) => {
-                    if !self.search_open {
-                        self.paste_text(&text);
-                    }
+                    self.paste_text(&text);
                 }
                 egui::Event::Key {
                     key,
@@ -2435,9 +2526,6 @@ impl App {
                     ..
                 } => {
                     if self.handle_shortcut(ctx, key, modifiers) {
-                        continue;
-                    }
-                    if self.search_open {
                         continue;
                     }
                     if let Some(session) = self.active_tab_mut() {
@@ -2524,10 +2612,6 @@ impl App {
                 }
                 _ => {}
             }
-        }
-        if self.search_open && key == egui::Key::Escape {
-            self.search_open = false;
-            return true;
         }
         false
     }
@@ -3827,6 +3911,12 @@ impl App {
         if self.selftest.is_some() {
             return;
         }
+        // Clicks on the terminal behind a dialog must not
+        // select or right-click-paste into it. The search bar
+        // is a panel, not a modal, so selection stays usable.
+        if self.ui_input_block().blocks_terminal_mouse() {
+            return;
+        }
         let (size, offset) = match self
             .projects
             .get(self.active_project)
@@ -4687,5 +4777,73 @@ mod tests {
         assert!(dark.r() > 0xe0 && dark.g() > 0xe0 && dark.b() > 0xe0);
         let light = metadata_text_color(false);
         assert!(light.r() < 0x30 && light.g() < 0x30 && light.b() < 0x30);
+    }
+
+    #[test]
+    fn ui_surfaces_block_terminal_keyboard() {
+        // Regression: typing in the tab-rename dialog also
+        // typed into the terminal behind it (2026-12-19).
+        // Every keyboard-owning surface must block routing.
+        assert!(!UiInputBlock::default().blocks_terminal_keyboard());
+        for block in [
+            UiInputBlock {
+                rename: true,
+                ..Default::default()
+            },
+            UiInputBlock {
+                search: true,
+                ..Default::default()
+            },
+            UiInputBlock {
+                history: true,
+                ..Default::default()
+            },
+            UiInputBlock {
+                settings: true,
+                ..Default::default()
+            },
+            UiInputBlock {
+                hook: true,
+                ..Default::default()
+            },
+            UiInputBlock {
+                interrupt_confirm: true,
+                ..Default::default()
+            },
+            UiInputBlock {
+                lease_confirm: true,
+                ..Default::default()
+            },
+            UiInputBlock {
+                paste_confirm: true,
+                ..Default::default()
+            },
+            UiInputBlock {
+                about: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(block.blocks_terminal_keyboard());
+        }
+        // Search alone keeps terminal mouse selection; modal
+        // surfaces (even combined with search) do not.
+        let search = UiInputBlock {
+            search: true,
+            ..Default::default()
+        };
+        assert!(search.search_only());
+        assert!(!search.blocks_terminal_mouse());
+        let rename = UiInputBlock {
+            rename: true,
+            ..Default::default()
+        };
+        assert!(rename.blocks_terminal_mouse());
+        let both = UiInputBlock {
+            search: true,
+            rename: true,
+            ..Default::default()
+        };
+        assert!(!both.search_only());
+        assert!(both.blocks_terminal_mouse());
     }
 }
