@@ -142,6 +142,34 @@ fn warning_color(ui: &egui::Ui) -> egui::Color32 {
     warning_color_for(ui.visuals().dark_mode)
 }
 
+/// Apply the window's theme setting to egui.
+///
+/// `set_visuals` alone writes into whichever theme slot is
+/// currently active, and egui's default theme preference
+/// follows the OS: with a light OS theme the window started
+/// light even though the setting said dark, and choosing
+/// light then dark in settings wrote dark visuals into the
+/// light slot (2026-12-19 feedback). Pin the theme preference
+/// to the setting and write visuals into that slot instead,
+/// so the OS theme can never override this window.
+fn apply_theme_to(ctx: &egui::Context, theme: &str) {
+    if theme == "light" {
+        ctx.set_theme(egui::Theme::Light);
+        ctx.set_visuals_of(egui::Theme::Light, egui::Visuals::light());
+    } else {
+        ctx.set_theme(egui::Theme::Dark);
+        ctx.set_visuals_of(egui::Theme::Dark, egui::Visuals::dark());
+    }
+}
+
+/// Default tab title per kind, shown when no custom title is set.
+fn default_tab_title(kind: TabKind) -> &'static str {
+    match kind {
+        TabKind::Human => "pwsh",
+        TabKind::Codex => "Codex",
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabKind {
     Human,
@@ -157,6 +185,7 @@ enum Backend {
 /// mirror a Core-owned session; local tabs are the degraded
 /// fallback when Core is unreachable.
 struct Tab {
+    /// User-chosen title; empty means the kind's default.
     title: String,
     kind: TabKind,
     /// Core tab group id (`human:<id>` / `codex:<project>:<thread>`).
@@ -249,6 +278,14 @@ impl Tab {
 
     fn running(&self) -> bool {
         self.state == "running"
+    }
+
+    fn display_title(&self) -> String {
+        if self.title.is_empty() {
+            default_tab_title(self.kind).to_string()
+        } else {
+            self.title.clone()
+        }
     }
 
     fn pump(&mut self) {
@@ -485,7 +522,7 @@ pub fn run(options: GuiOptions) -> Result<(), String> {
         "termlink",
         native_options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            apply_theme_to(&cc.egui_ctx, "dark");
             let font_loaded = widget::load_japanese_font(&cc.egui_ctx);
             let mut app = App::new(cc.egui_ctx.clone(), selftest.clone());
             app.font_loaded = font_loaded;
@@ -566,6 +603,8 @@ struct App {
     hook_exe: String,
     hook_status: Option<String>,
     hook_message: Option<String>,
+    /// Tab rename dialog: (tab identity key, edit buffer).
+    rename_tab: Option<(String, String)>,
 }
 
 struct PendingCreate {
@@ -636,6 +675,7 @@ impl App {
             hook_exe: String::new(),
             hook_status: None,
             hook_message: None,
+            rename_tab: None,
         };
         // M7 settings: load (broken files fall back to defaults
         // with a notice), restore hidden tabs, apply the theme,
@@ -690,11 +730,7 @@ impl App {
     }
 
     fn apply_theme(&self) {
-        if self.settings.theme == "light" {
-            self.ctx.set_visuals(egui::Visuals::light());
-        } else {
-            self.ctx.set_visuals(egui::Visuals::dark());
-        }
+        apply_theme_to(&self.ctx, &self.settings.theme);
     }
 
     /// Persist settings (GUI is the single writer). Failures are
@@ -823,7 +859,7 @@ impl App {
             ctx.request_repaint();
         }) {
             Ok(session) => {
-                let mut tab = Tab::local("pwsh".to_string(), session, cwd);
+                let mut tab = Tab::local(String::new(), session, cwd);
                 tab.project_id = project_id.to_string();
                 tab.session_id = Some(session_id);
                 tab.history_inbox = history_inbox;
@@ -1101,6 +1137,7 @@ impl App {
                 .find(|tab| tab.tab_id == group.tab_id);
             match existing {
                 Some(tab) => {
+                    tab.title = group.title.clone();
                     tab.session_ids = group.session_ids.clone();
                     if tab.session_id.as_deref() != Some(group.latest_session_id.as_str()) {
                         tab.session_id = Some(group.latest_session_id.clone());
@@ -1119,10 +1156,7 @@ impl App {
                     }
                 }
                 None => {
-                    let title = match kind {
-                        TabKind::Human => "pwsh".to_string(),
-                        TabKind::Codex => "Codex".to_string(),
-                    };
+                    let title = group.title.clone();
                     let mut tab = Tab::remote(
                         title,
                         kind,
@@ -1255,7 +1289,7 @@ impl App {
                     }
                     None => {
                         let mut tab = Tab::remote(
-                            "Codex".into(),
+                            String::new(),
                             TabKind::Codex,
                             tab_id,
                             session_id.clone(),
@@ -1407,7 +1441,7 @@ impl App {
                     };
                     let project_id = self.projects[pending.project_index].project_id.clone();
                     let mut tab = Tab::remote(
-                        "pwsh".into(),
+                        String::new(),
                         TabKind::Human,
                         format!("human:{session_id}"),
                         session_id.clone(),
@@ -1443,6 +1477,15 @@ impl App {
                 self.history_corrupt = corrupt_lines;
             }
             CoreEvent::TabState { jsonl } => self.apply_tab_state(&jsonl),
+            CoreEvent::TabRenamed { tab_id, title } => {
+                for project in &mut self.projects {
+                    for tab in &mut project.tabs {
+                        if tab.tab_id == tab_id {
+                            tab.title = title.clone();
+                        }
+                    }
+                }
+            }
             CoreEvent::Retention { message } => {
                 self.settings_message = Some(message.clone());
                 self.notice = Some(message);
@@ -1623,6 +1666,99 @@ impl App {
         self.restore_selection();
     }
 
+    /// Start renaming the tab at (project_index, tab_index).
+    fn begin_rename_tab(&mut self, project_index: usize, tab_index: usize) {
+        if let Some(tab) = self
+            .projects
+            .get(project_index)
+            .and_then(|project| project.tabs.get(tab_index))
+        {
+            let key = Self::tab_key(tab);
+            if !key.is_empty() {
+                self.rename_tab = Some((key, tab.display_title()));
+            }
+        }
+    }
+
+    /// Confirm the rename dialog. Empty resets to the default
+    /// title. Remote tabs persist through Core (shared by all
+    /// windows and across restarts); local fallback tabs keep
+    /// the name in memory only.
+    fn confirm_rename_tab(&mut self) {
+        let Some((key, buffer)) = self.rename_tab.take() else {
+            return;
+        };
+        let title: String = buffer
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(64)
+            .collect();
+        let title = title.trim().to_string();
+        let Some((project_index, tab_index)) = self.find_tab_position(&key) else {
+            return;
+        };
+        let tab = &mut self.projects[project_index].tabs[tab_index];
+        // Typing the default name back also means "default".
+        tab.title = if title == default_tab_title(tab.kind) {
+            String::new()
+        } else {
+            title.clone()
+        };
+        let tab_id = tab.tab_id.clone();
+        let stored = tab.title.clone();
+        if !tab_id.is_empty() {
+            if let Some(core) = &self.core {
+                let _ = core.commands.send(CoreCommand::RenameTab {
+                    tab_id,
+                    title: stored,
+                });
+            }
+        }
+    }
+
+    fn rename_tab_window(&mut self, ctx: &egui::Context) {
+        if self.rename_tab.is_none() {
+            return;
+        }
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("タブ名を変更")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if let Some((_, buffer)) = &mut self.rename_tab {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(buffer)
+                            .hint_text("空欄で既定の名前に戻ります")
+                            .desired_width(240.0),
+                    );
+                    response.request_focus();
+                    if response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        confirm = true;
+                    }
+                }
+                ui.label("空欄にすると既定の名前（pwsh / Codex）に戻ります。");
+                ui.horizontal(|ui| {
+                    if ui.button("変更").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("キャンセル").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel || !open {
+            self.rename_tab = None;
+        } else if confirm {
+            self.confirm_rename_tab();
+        }
+    }
+
     fn open_history(&mut self) {
         // Default the re-run target to the tab that is active
         // right now, every time the history opens. Keeping a
@@ -1801,7 +1937,13 @@ impl App {
                             .unwrap_or_default();
                         targets.push((
                             key,
-                            format!("{} / {} #{}{}", project.name, tab.title, index + 1, suffix),
+                            format!(
+                                "{} / {} #{}{}",
+                                project.name,
+                                tab.display_title(),
+                                index + 1,
+                                suffix
+                            ),
                         ));
                     }
                 }
@@ -3556,6 +3698,7 @@ impl eframe::App for App {
         // the completion mockup (attachment 24). The menu bar
         // (M3) stays above it.
         let mut close_tab: Option<usize> = None;
+        let mut rename_tab: Option<usize> = None;
         let mut add_tab = false;
         let mut handover = false;
         // The tab bar was drawn directly on the dark root
@@ -3590,11 +3733,11 @@ impl eframe::App for App {
                     let tab = &project.tabs[index];
                     let exited = !tab.running();
                     let title = if tab.state == "exited_unrecorded" {
-                        format!("{} (終了通知なし)", tab.title)
+                        format!("{} (終了通知なし)", tab.display_title())
                     } else if exited {
-                        format!("{} (終了)", tab.title)
+                        format!("{} (終了)", tab.display_title())
                     } else {
-                        tab.title.clone()
+                        tab.display_title()
                     };
                     if tab.kind == TabKind::Codex {
                         let color = if tab.running() {
@@ -3604,12 +3747,19 @@ impl eframe::App for App {
                         };
                         ui.colored_label(color, "●");
                     }
-                    if ui
-                        .selectable_label(project.active_tab == index, title)
-                        .clicked()
-                    {
+                    let response = ui.selectable_label(project.active_tab == index, title);
+                    if response.clicked() {
                         project.active_tab = index;
                     }
+                    if response.double_clicked() {
+                        rename_tab = Some(index);
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("名前を変更").clicked() {
+                            rename_tab = Some(index);
+                            ui.close();
+                        }
+                    });
                     if ui.small_button("×").clicked() {
                         close_tab = Some(index);
                     }
@@ -3642,6 +3792,10 @@ impl eframe::App for App {
         if let Some(index) = close_tab {
             let project_index = self.active_project;
             self.close_tab_at(project_index, index);
+        }
+        if let Some(index) = rename_tab {
+            let project_index = self.active_project;
+            self.begin_rename_tab(project_index, index);
         }
         ui.separator();
         self.codex_control_bar(ui);
@@ -3716,6 +3870,7 @@ impl eframe::App for App {
 
         self.dialogs(&ctx);
         self.settings_window(&ctx);
+        self.rename_tab_window(&ctx);
         self.persist_selection_if_changed();
     }
 }
@@ -4233,6 +4388,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn theme_setting_pins_preference_over_system() {
+        // Regression: set_visuals alone left the preference on
+        // System, so a light OS theme started the window light
+        // despite the dark setting (2026-12-19 feedback).
+        let ctx = egui::Context::default();
+        apply_theme_to(&ctx, "dark");
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert!(ctx.global_style().visuals.dark_mode);
+        apply_theme_to(&ctx, "light");
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        assert!(!ctx.global_style().visuals.dark_mode);
+        // Unknown values fall back to dark, like sanitized().
+        apply_theme_to(&ctx, "neon");
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
     }
 
     #[test]

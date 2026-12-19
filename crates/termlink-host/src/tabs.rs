@@ -68,6 +68,8 @@ pub struct TabGroup {
     /// the GUI can show a history count without a tab.
     pub visible: bool,
     pub latest_activity_ms: i64,
+    /// User-chosen tab title; empty means the default title.
+    pub title: String,
 }
 
 impl TabGroup {
@@ -92,6 +94,7 @@ impl TabGroup {
                 "latest_activity_ms",
                 JsonValue::Int(self.latest_activity_ms),
             ),
+            ("title", JsonValue::Str(self.title.clone())),
         ])
     }
 }
@@ -128,6 +131,7 @@ impl TabGroup {
             folded_count: get_int("folded_count").max(0) as usize,
             visible: matches!(object.get("visible"), Some(JsonValue::Bool(true))),
             latest_activity_ms: get_int("latest_activity_ms"),
+            title: get_str("title"),
         })
     }
 }
@@ -201,6 +205,16 @@ pub fn aggregate_tabs(records: &[SessionRecord], config: &TabConfig) -> Vec<TabG
             }
             listed.sort_by_key(|record| record.created_ms);
             let folded_count = sessions.len() - listed.len();
+            // Renamed title: the most recently created session
+            // carrying one wins, so a new Codex execution in the
+            // same thread keeps the group's name even though its
+            // own record starts untitled.
+            let title = sessions
+                .iter()
+                .rev()
+                .find(|record| !record.title.is_empty())
+                .map(|record| record.title.clone())
+                .unwrap_or_default();
             TabGroup {
                 tab_id,
                 kind: first.kind,
@@ -217,6 +231,7 @@ pub fn aggregate_tabs(records: &[SessionRecord], config: &TabConfig) -> Vec<TabG
                 // groups are folded below once recency is known.
                 visible: true,
                 latest_activity_ms: activity_ms(latest),
+                title,
             }
         })
         .collect();
@@ -252,6 +267,29 @@ pub fn aggregate_tabs(records: &[SessionRecord], config: &TabConfig) -> Vec<TabG
     tabs
 }
 
+/// Tab group id a session belongs to (same keying as
+/// `aggregate_tabs`).
+pub fn tab_id_for(record: &SessionRecord) -> String {
+    match record.kind {
+        SessionKind::Human => format!("human:{}", record.session_id),
+        SessionKind::Codex => format!("codex:{}:{}", record.project_id, record.codex_thread_id),
+    }
+}
+
+/// Apply a user-chosen title to every session in a tab group.
+/// An empty title clears the rename back to the default.
+/// Returns how many records matched the group.
+pub fn apply_tab_title(records: &mut [SessionRecord], tab_id: &str, title: &str) -> usize {
+    let mut matched = 0;
+    for record in records.iter_mut() {
+        if tab_id_for(record) == tab_id {
+            record.title = title.to_string();
+            matched += 1;
+        }
+    }
+    matched
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +314,7 @@ mod tests {
             exit_code: if finished > 0 { Some(0) } else { None },
             lease_owner: "codex".into(),
             tty: false,
+            title: String::new(),
         }
     }
 
@@ -356,5 +395,32 @@ mod tests {
         assert_eq!(tabs[0].folded_count, 3);
         // Most recent finished sessions are the listed ones.
         assert_eq!(tabs[0].session_ids, vec!["s3", "s4", "s5"]);
+    }
+
+    #[test]
+    fn rename_applies_to_group_and_survives_new_session() {
+        let mut records = vec![codex("s1", "t1", 0, 100), codex("s2", "t1", 200, 300)];
+        assert_eq!(apply_tab_title(&mut records, "codex:proj:t1", "調査"), 2);
+        let tabs = aggregate_tabs(&records, &TabConfig::default());
+        assert_eq!(tabs[0].title, "調査");
+        // A later execution in the same thread starts untitled
+        // but the group keeps its name.
+        records.push(codex("s3", "t1", 400, 0));
+        let tabs = aggregate_tabs(&records, &TabConfig::default());
+        assert_eq!(tabs[0].title, "調査");
+        // Empty title resets to the default.
+        assert_eq!(apply_tab_title(&mut records, "codex:proj:t1", ""), 3);
+        let tabs = aggregate_tabs(&records, &TabConfig::default());
+        assert_eq!(tabs[0].title, "");
+        assert_eq!(apply_tab_title(&mut records, "codex:proj:nope", "x"), 0);
+    }
+
+    #[test]
+    fn tab_group_title_round_trips() {
+        let mut records = vec![codex("s1", "t1", 0, 100)];
+        apply_tab_title(&mut records, "codex:proj:t1", "名前");
+        let tabs = aggregate_tabs(&records, &TabConfig::default());
+        let restored = TabGroup::from_line(&tabs[0].to_line()).unwrap();
+        assert_eq!(restored.title, "名前");
     }
 }

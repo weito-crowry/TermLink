@@ -92,6 +92,11 @@ pub enum CoreEvent {
     Retention {
         message: String,
     },
+    /// A tab was renamed in some window (title shared via Core).
+    TabRenamed {
+        tab_id: String,
+        title: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +168,10 @@ pub enum CoreCommand {
         jsonl: String,
     },
     ApplyRetention,
+    RenameTab {
+        tab_id: String,
+        title: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -604,6 +613,12 @@ fn serve(control: &mut CoreClient, command: CoreCommand, send: &dyn Fn(CoreEvent
                 message: format!("清掃に失敗しました: {error}"),
             }),
         },
+        CoreCommand::RenameTab { tab_id, title } => control
+            .request(
+                "rename_tab",
+                &[("tab_id", str_value(tab_id)), ("title", str_value(title))],
+            )
+            .is_ok(),
         CoreCommand::RefreshList => match control.request("list_sessions", &[]) {
             Ok(response) => {
                 let (records, tabs) = parse_list(&response);
@@ -673,6 +688,10 @@ fn map_event(frame: &termlink_core::json::JsonObject) -> Option<CoreEvent> {
             rewritten_command: field_str(frame, "rewritten_command").to_string(),
             cwd: field_str(frame, "cwd").to_string(),
             tty: matches!(frame.get("tty"), Some(JsonValue::Bool(true))),
+        }),
+        "tab_renamed" => Some(CoreEvent::TabRenamed {
+            tab_id: field_str(frame, "tab_id").to_string(),
+            title: field_str(frame, "title").to_string(),
         }),
         "session_resize" => Some(CoreEvent::Resized {
             session_id: field_str(frame, "session_id").to_string(),

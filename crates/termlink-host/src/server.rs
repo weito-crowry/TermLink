@@ -28,7 +28,7 @@ use crate::protocol::{
     field_int, field_str, int_value, proxy_method_allowed, read_frame, str_value, write_frame,
     Role, PROTOCOL_VERSION,
 };
-use crate::tabs::{aggregate_tabs, TabConfig};
+use crate::tabs::{aggregate_tabs, apply_tab_title, tab_id_for, TabConfig};
 use crate::vt::VtState;
 
 #[derive(Debug, Clone)]
@@ -665,6 +665,7 @@ fn dispatch(
         "apply_retention" => apply_retention(state),
         "set_tab_state" => set_tab_state(state, frame),
         "close_session" => close_session(state, frame),
+        "rename_tab" => rename_tab(state, frame),
         "subscribe" => subscribe(state, frame, event_tx, connection_id),
         "shutdown" => {
             state.lock().unwrap().shutdown = true;
@@ -809,6 +810,7 @@ fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<Event
             exit_code: None,
             lease_owner: "human".into(),
             tty: false,
+            title: String::new(),
         });
         state.sessions.insert(
             session_id.clone(),
@@ -1064,6 +1066,21 @@ fn register_codex_session(state: &SharedState, frame: &JsonObject) -> Result<Eve
     state.touch();
     let session_id = next_session_id(&mut state, SessionKind::Codex);
     let token = make_token(state.next_id);
+    // Inherit the group's renamed title so the new record is
+    // consistent with the tab it joins.
+    let inherited_title = state
+        .ledger
+        .records
+        .iter()
+        .rev()
+        .find(|record| {
+            record.kind == SessionKind::Codex
+                && record.project_id == field_str(frame, "project_id")
+                && record.codex_thread_id == field_str(frame, "codex_thread_id")
+                && !record.title.is_empty()
+        })
+        .map(|record| record.title.clone())
+        .unwrap_or_default();
     state.ledger.upsert(SessionRecord {
         session_id: session_id.clone(),
         kind: SessionKind::Codex,
@@ -1079,6 +1096,7 @@ fn register_codex_session(state: &SharedState, frame: &JsonObject) -> Result<Eve
         exit_code: None,
         lease_owner: "codex".into(),
         tty: matches!(frame.get("tty"), Some(JsonValue::Bool(true))),
+        title: inherited_title,
     });
     let record = state
         .ledger
@@ -1623,6 +1641,46 @@ fn close_session(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, 
     state.broadcast(
         &session_id,
         session_event(&session_id, SessionState::Interrupted, None),
+    );
+    Ok(Vec::new())
+}
+
+/// Rename a tab (human session or Codex group). GUI-only:
+/// proxy connections are denied by `proxy_method_allowed`.
+/// The title lives in the ledger, so it survives GUI restarts
+/// and is shared by every window; an empty title resets to
+/// the default. Other windows learn via the broadcast event.
+fn rename_tab(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let tab_id = field_str(frame, "tab_id").to_string();
+    let title: String = field_str(frame, "title")
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(64)
+        .collect();
+    let title = title.trim().to_string();
+    let mut state = state.lock().unwrap();
+    state.touch();
+    let first_session = state
+        .ledger
+        .records
+        .iter()
+        .find(|record| tab_id_for(record) == tab_id)
+        .map(|record| record.session_id.clone());
+    let Some(first_session) = first_session else {
+        return Err(format!("unknown tab {tab_id}"));
+    };
+    apply_tab_title(&mut state.ledger.records, &tab_id, &title);
+    state.ledger.save();
+    state.broadcast(
+        &first_session,
+        vec![
+            ("type".into(), str_value("event")),
+            ("event".into(), str_value("tab_renamed")),
+            ("session_id".into(), str_value(first_session.clone())),
+            ("tab_id".into(), str_value(tab_id)),
+            ("title".into(), str_value(title)),
+        ],
     );
     Ok(Vec::new())
 }

@@ -170,6 +170,7 @@ mod tests {
             "set_recording_filter",
             "get_tab_state",
             "set_tab_state",
+            "rename_tab",
         ] {
             assert!(!proxy_method_allowed(method), "{method}");
         }

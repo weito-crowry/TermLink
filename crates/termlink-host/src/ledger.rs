@@ -95,6 +95,10 @@ pub struct SessionRecord {
     /// goes straight to the terminal and lease input cannot be
     /// injected through the inherited stdio.
     pub tty: bool,
+    /// User-chosen tab title (rename). Empty means the default
+    /// title for the kind. Stored per session; Codex groups
+    /// share the title across their sessions (see tabs.rs).
+    pub title: String,
 }
 
 impl SessionRecord {
@@ -125,6 +129,7 @@ impl SessionRecord {
             ),
             ("lease_owner", JsonValue::Str(self.lease_owner.clone())),
             ("tty", JsonValue::Bool(self.tty)),
+            ("title", JsonValue::Str(self.title.clone())),
         ])
     }
 
@@ -158,6 +163,7 @@ impl SessionRecord {
             exit_code: object.get("exit_code").and_then(|value| value.as_int()),
             lease_owner: get_str("lease_owner"),
             tty: matches!(object.get("tty"), Some(JsonValue::Bool(true))),
+            title: get_str("title"),
         })
     }
 }
@@ -270,6 +276,7 @@ mod tests {
             exit_code: None,
             lease_owner: "codex".into(),
             tty: true,
+            title: "作業タブ".into(),
         }
     }
 
