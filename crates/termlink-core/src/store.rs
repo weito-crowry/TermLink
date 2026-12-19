@@ -385,6 +385,24 @@ pub fn search_history<'a>(
     hits
 }
 
+/// Keep only records belonging to one tab. `accepted_ids`
+/// carries every identifier the tab's history may have been
+/// recorded under: the stable tab id plus the session ids of
+/// its sessions (records written before stable tab ids used
+/// the session id as tab_id). An empty list means no filtering.
+pub fn filter_history_by_tab_ids<'a>(
+    records: Vec<&'a HistoryRecord>,
+    accepted_ids: &[String],
+) -> Vec<&'a HistoryRecord> {
+    if accepted_ids.is_empty() {
+        return records;
+    }
+    records
+        .into_iter()
+        .filter(|record| accepted_ids.iter().any(|id| id == &record.tab_id))
+        .collect()
+}
+
 /// Result of a merged history read.
 #[derive(Debug, Default)]
 pub struct HistoryRead {
@@ -1111,5 +1129,24 @@ mod tests {
         let hits = search_history(&records, "", "codex");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "3");
+    }
+
+    #[test]
+    fn history_tab_filter_accepts_stable_and_legacy_ids() {
+        let mut a = record("1", 1, "git status");
+        a.tab_id = "human:s-1".into();
+        let mut b = record("2", 5, "git log");
+        // Legacy record: tab_id is the bare session id.
+        b.tab_id = "s-1".into();
+        let mut c = record("3", 9, "cargo test");
+        c.tab_id = "human:s-2".into();
+        let records = vec![a, b, c];
+        let accepted = vec!["human:s-1".to_string(), "s-1".to_string()];
+        let hits = filter_history_by_tab_ids(search_history(&records, "", ""), &accepted);
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.id != "3"));
+        // Empty accepted list disables the filter.
+        let hits = filter_history_by_tab_ids(search_history(&records, "", ""), &[]);
+        assert_eq!(hits.len(), 3);
     }
 }

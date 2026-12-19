@@ -97,6 +97,14 @@ pub enum CoreEvent {
         tab_id: String,
         title: String,
     },
+    /// An ended human tab was restarted (in some window) with a
+    /// new session under the same stable tab id.
+    TabRestarted {
+        tab_id: String,
+        session_id: String,
+        title: String,
+        cwd: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -145,22 +153,27 @@ pub enum CoreCommand {
     ListHistory {
         query: String,
         source: String,
+        /// Per-tab history filter: accepted tab/session ids.
+        tab_ids: Vec<String>,
     },
     DeleteHistory {
         record_id: String,
         query: String,
         source: String,
+        tab_ids: Vec<String>,
     },
     PinHistory {
         record_id: String,
         pinned: bool,
         query: String,
         source: String,
+        tab_ids: Vec<String>,
     },
     SetRecordingFilter {
         filter: RecordingFilter,
         query: String,
         source: String,
+        tab_ids: Vec<String>,
     },
     #[allow(dead_code)]
     GetTabState,
@@ -171,6 +184,11 @@ pub enum CoreCommand {
     RenameTab {
         tab_id: String,
         title: String,
+    },
+    RestartTab {
+        tab_id: String,
+        cols: u16,
+        rows: u16,
     },
 }
 
@@ -556,20 +574,26 @@ fn serve(control: &mut CoreClient, command: CoreCommand, send: &dyn Fn(CoreEvent
                 Err(_) => true,
             }
         }
-        CoreCommand::ListHistory { query, source } => fetch_history(control, &query, &source, send),
+        CoreCommand::ListHistory {
+            query,
+            source,
+            tab_ids,
+        } => fetch_history(control, &query, &source, &tab_ids, send),
         CoreCommand::DeleteHistory {
             record_id,
             query,
             source,
+            tab_ids,
         } => {
             let _ = control.request("delete_history", &[("record_id", str_value(record_id))]);
-            fetch_history(control, &query, &source, send)
+            fetch_history(control, &query, &source, &tab_ids, send)
         }
         CoreCommand::PinHistory {
             record_id,
             pinned,
             query,
             source,
+            tab_ids,
         } => {
             let _ = control.request(
                 "pin_history",
@@ -578,18 +602,19 @@ fn serve(control: &mut CoreClient, command: CoreCommand, send: &dyn Fn(CoreEvent
                     ("pinned", JsonValue::Bool(pinned)),
                 ],
             );
-            fetch_history(control, &query, &source, send)
+            fetch_history(control, &query, &source, &tab_ids, send)
         }
         CoreCommand::SetRecordingFilter {
             filter,
             query,
             source,
+            tab_ids,
         } => {
             let _ = control.request(
                 "set_recording_filter",
                 &[("filter", str_value(filter.to_line()))],
             );
-            fetch_history(control, &query, &source, send)
+            fetch_history(control, &query, &source, &tab_ids, send)
         }
         CoreCommand::GetTabState => match control.request("get_tab_state", &[]) {
             Ok(response) => send(CoreEvent::TabState {
@@ -619,6 +644,18 @@ fn serve(control: &mut CoreClient, command: CoreCommand, send: &dyn Fn(CoreEvent
                 &[("tab_id", str_value(tab_id)), ("title", str_value(title))],
             )
             .is_ok(),
+        // The tab_restarted broadcast updates every window,
+        // including this one; no direct event is needed here.
+        CoreCommand::RestartTab { tab_id, cols, rows } => control
+            .request(
+                "restart_human_tab",
+                &[
+                    ("tab_id", str_value(tab_id)),
+                    ("cols", int_value(cols as i64)),
+                    ("rows", int_value(rows as i64)),
+                ],
+            )
+            .is_ok(),
         CoreCommand::RefreshList => match control.request("list_sessions", &[]) {
             Ok(response) => {
                 let (records, tabs) = parse_list(&response);
@@ -633,6 +670,7 @@ fn fetch_history(
     control: &mut CoreClient,
     query: &str,
     source: &str,
+    tab_ids: &[String],
     send: &dyn Fn(CoreEvent) -> bool,
 ) -> bool {
     let Ok(response) = control.request(
@@ -640,6 +678,7 @@ fn fetch_history(
         &[
             ("query", str_value(query.to_string())),
             ("source", str_value(source.to_string())),
+            ("tab_ids", str_value(tab_ids.join(","))),
             ("limit", int_value(500)),
         ],
     ) else {
@@ -692,6 +731,12 @@ fn map_event(frame: &termlink_core::json::JsonObject) -> Option<CoreEvent> {
         "tab_renamed" => Some(CoreEvent::TabRenamed {
             tab_id: field_str(frame, "tab_id").to_string(),
             title: field_str(frame, "title").to_string(),
+        }),
+        "tab_restarted" => Some(CoreEvent::TabRestarted {
+            tab_id: field_str(frame, "tab_id").to_string(),
+            session_id: field_str(frame, "session_id").to_string(),
+            title: field_str(frame, "title").to_string(),
+            cwd: field_str(frame, "cwd").to_string(),
         }),
         "session_resize" => Some(CoreEvent::Resized {
             session_id: field_str(frame, "session_id").to_string(),

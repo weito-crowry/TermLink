@@ -171,6 +171,7 @@ mod tests {
             "get_tab_state",
             "set_tab_state",
             "rename_tab",
+            "restart_human_tab",
         ] {
             assert!(!proxy_method_allowed(method), "{method}");
         }

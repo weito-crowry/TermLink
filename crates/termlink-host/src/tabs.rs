@@ -158,7 +158,11 @@ pub fn aggregate_tabs(records: &[SessionRecord], config: &TabConfig) -> Vec<TabG
     let mut groups: BTreeMap<String, Vec<&SessionRecord>> = BTreeMap::new();
     for record in records {
         let key = match record.kind {
-            SessionKind::Human => format!("human:{}", record.session_id),
+            // Human sessions group by their stable tab id so a
+            // restarted tab (new session, same tab) stays one
+            // tab. Legacy records without a tab id are their
+            // own tab, keyed by session as before.
+            SessionKind::Human => tab_id_for(record),
             SessionKind::Codex => {
                 if record.codex_thread_id.is_empty() {
                     format!("codex:{}:", record.project_id)
@@ -271,9 +275,53 @@ pub fn aggregate_tabs(records: &[SessionRecord], config: &TabConfig) -> Vec<TabG
 /// `aggregate_tabs`).
 pub fn tab_id_for(record: &SessionRecord) -> String {
     match record.kind {
-        SessionKind::Human => format!("human:{}", record.session_id),
+        SessionKind::Human => {
+            if record.tab_id.is_empty() {
+                format!("human:{}", record.session_id)
+            } else {
+                record.tab_id.clone()
+            }
+        }
         SessionKind::Codex => format!("codex:{}:{}", record.project_id, record.codex_thread_id),
     }
+}
+
+/// Resolve a tab restart request: the latest human session of
+/// the tab, whose project/cwd/title the new session inherits.
+/// Restarting is refused while any session of the tab is still
+/// running, and for Codex/unknown tabs.
+pub fn restart_source(records: &[SessionRecord], tab_id: &str) -> Result<SessionRecord, String> {
+    let mut sessions: Vec<&SessionRecord> = records
+        .iter()
+        .filter(|record| tab_id_for(record) == tab_id)
+        .collect();
+    if sessions.is_empty() {
+        return Err(format!("unknown tab {tab_id}"));
+    }
+    if sessions
+        .iter()
+        .any(|record| record.kind != SessionKind::Human)
+    {
+        return Err("only human tabs can be restarted".into());
+    }
+    if sessions
+        .iter()
+        .any(|record| record.state == SessionState::Running)
+    {
+        return Err("tab is already running".into());
+    }
+    sessions.sort_by_key(|record| record.created_ms);
+    let latest = sessions[sessions.len() - 1];
+    // Title may live on an older session of the tab.
+    let title = sessions
+        .iter()
+        .rev()
+        .find(|record| !record.title.is_empty())
+        .map(|record| record.title.clone())
+        .unwrap_or_default();
+    let mut source = latest.clone();
+    source.title = title;
+    Ok(source)
 }
 
 /// Apply a user-chosen title to every session in a tab group.
@@ -315,6 +363,32 @@ mod tests {
             lease_owner: "codex".into(),
             tty: false,
             title: String::new(),
+            tab_id: String::new(),
+        }
+    }
+
+    fn human(id: &str, tab_id: &str, created: i64, finished: i64) -> SessionRecord {
+        SessionRecord {
+            session_id: id.into(),
+            kind: SessionKind::Human,
+            project_id: "proj".into(),
+            state: if finished > 0 {
+                SessionState::ExitedUnrecorded
+            } else {
+                SessionState::Running
+            },
+            cwd: "C:\\work".into(),
+            command: String::new(),
+            rewritten_command: String::new(),
+            execution_id: String::new(),
+            codex_thread_id: String::new(),
+            created_ms: created,
+            finished_ms: finished,
+            exit_code: None,
+            lease_owner: "human".into(),
+            tty: false,
+            title: String::new(),
+            tab_id: tab_id.into(),
         }
     }
 
@@ -413,6 +487,45 @@ mod tests {
         let tabs = aggregate_tabs(&records, &TabConfig::default());
         assert_eq!(tabs[0].title, "");
         assert_eq!(apply_tab_title(&mut records, "codex:proj:nope", "x"), 0);
+    }
+
+    #[test]
+    fn restarted_human_sessions_stay_one_tab() {
+        let mut old = human("s1", "human:s1", 0, 100);
+        old.title = "調査".into();
+        let new = human("s2", "human:s1", 200, 0);
+        let legacy = human("s3", "", 300, 400);
+        let tabs = aggregate_tabs(&[old, new, legacy], &TabConfig::default());
+        assert_eq!(tabs.len(), 2);
+        let restarted = tabs.iter().find(|t| t.tab_id == "human:s1").unwrap();
+        assert_eq!(restarted.session_ids, vec!["s1", "s2"]);
+        assert_eq!(restarted.latest_session_id, "s2");
+        assert_eq!(restarted.running_count, 1);
+        assert_eq!(restarted.title, "調査");
+        assert!(tabs.iter().any(|t| t.tab_id == "human:s3"));
+    }
+
+    #[test]
+    fn restart_source_keeps_name_cwd_and_tab_id() {
+        let mut old = human("s1", "human:s1", 0, 100);
+        old.title = "調査".into();
+        let mut latest = human("s2", "human:s1", 200, 300);
+        latest.cwd = "C:\\other".into();
+        let source = restart_source(&[old, latest], "human:s1").unwrap();
+        assert_eq!(source.session_id, "s2");
+        assert_eq!(source.title, "調査");
+        assert_eq!(source.cwd, "C:\\other");
+        assert_eq!(source.project_id, "proj");
+        assert_eq!(tab_id_for(&source), "human:s1");
+    }
+
+    #[test]
+    fn restart_source_refuses_running_and_codex_tabs() {
+        let running = human("s1", "human:s1", 0, 0);
+        assert!(restart_source(&[running], "human:s1").is_err());
+        let codex_tab = vec![codex("c1", "t1", 0, 100)];
+        assert!(restart_source(&codex_tab, "codex:proj:t1").is_err());
+        assert!(restart_source(&codex_tab, "human:nope").is_err());
     }
 
     #[test]

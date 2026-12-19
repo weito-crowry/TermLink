@@ -71,7 +71,7 @@ function global:prompt {
                 id         = [guid]::NewGuid().ToString('N')
                 ts         = [int64]$pending.ts
                 project_id = [string]$env:TERMLINK_PROJECT_ID
-                tab_id     = [string]$env:TERMLINK_SESSION_ID
+                tab_id     = if ($env:TERMLINK_TAB_ID) { [string]$env:TERMLINK_TAB_ID } else { [string]$env:TERMLINK_SESSION_ID }
                 shell      = 'pwsh'
                 cwd_before = [string]$pending.cwd_before
                 command    = [string]$pending.command

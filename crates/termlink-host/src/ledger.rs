@@ -99,6 +99,12 @@ pub struct SessionRecord {
     /// title for the kind. Stored per session; Codex groups
     /// share the title across their sessions (see tabs.rs).
     pub title: String,
+    /// Stable tab identity for human tabs. A restarted tab gets
+    /// a new session but keeps this id, so the tab name, history
+    /// linkage and GUI identity survive Core restarts. Empty on
+    /// records written before tab restart existed (and on Codex
+    /// records, whose tab id derives from project/thread).
+    pub tab_id: String,
 }
 
 impl SessionRecord {
@@ -130,6 +136,7 @@ impl SessionRecord {
             ("lease_owner", JsonValue::Str(self.lease_owner.clone())),
             ("tty", JsonValue::Bool(self.tty)),
             ("title", JsonValue::Str(self.title.clone())),
+            ("tab_id", JsonValue::Str(self.tab_id.clone())),
         ])
     }
 
@@ -164,6 +171,7 @@ impl SessionRecord {
             lease_owner: get_str("lease_owner"),
             tty: matches!(object.get("tty"), Some(JsonValue::Bool(true))),
             title: get_str("title"),
+            tab_id: get_str("tab_id"),
         })
     }
 }
@@ -277,6 +285,7 @@ mod tests {
             lease_owner: "codex".into(),
             tty: true,
             title: "作業タブ".into(),
+            tab_id: "human:s-1".into(),
         }
     }
 

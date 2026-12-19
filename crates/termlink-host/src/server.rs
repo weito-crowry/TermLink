@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 
 use termlink_core::json::{base64_decode, base64_encode, encode_object, JsonObject, JsonValue};
 use termlink_core::settings::settings_path;
-use termlink_core::{load_settings, search_history, AppSettings, DataStore, HistoryRecord};
+use termlink_core::{
+    filter_history_by_tab_ids, load_settings, search_history, AppSettings, DataStore, HistoryRecord,
+};
 use termlink_terminal::{Session, SessionConfig, TerminalSize};
 
 use crate::job::JobGuard;
@@ -28,7 +30,7 @@ use crate::protocol::{
     field_int, field_str, int_value, proxy_method_allowed, read_frame, str_value, write_frame,
     Role, PROTOCOL_VERSION,
 };
-use crate::tabs::{aggregate_tabs, apply_tab_title, tab_id_for, TabConfig};
+use crate::tabs::{aggregate_tabs, apply_tab_title, restart_source, tab_id_for, TabConfig};
 use crate::vt::VtState;
 
 #[derive(Debug, Clone)]
@@ -644,6 +646,7 @@ fn dispatch(
             ])
         }
         "create_human_session" => create_human_session(state, frame),
+        "restart_human_tab" => restart_human_tab(state, frame),
         "register_codex_session" => register_codex_session(state, frame),
         "append_chunk" => append_chunk(state, frame),
         "finish_session" => finish_session(state, frame),
@@ -757,6 +760,64 @@ fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<Event
     let size = size_from(frame);
     let cwd = field_str(frame, "cwd").to_string();
     let project_id = field_str(frame, "project_id").to_string();
+    let session_id = spawn_human_session(state, &project_id, &cwd, size, "", "")?;
+    Ok(vec![("session_id".into(), str_value(session_id))])
+}
+
+/// Restart an ended human tab: a new shell session under the
+/// same stable tab id, inheriting project, cwd and title, so
+/// the tab (and its history linkage) continues across Core
+/// restarts. GUI-only; running tabs are refused. Other
+/// windows learn via the broadcast event.
+fn restart_human_tab(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let size = size_from(frame);
+    let tab_id = field_str(frame, "tab_id").to_string();
+    let source = {
+        let mut state = state.lock().unwrap();
+        state.touch();
+        restart_source(&state.ledger.records, &tab_id)?
+    };
+    let session_id = spawn_human_session(
+        state,
+        &source.project_id,
+        &source.cwd,
+        size,
+        &tab_id,
+        &source.title,
+    )?;
+    {
+        let mut state = state.lock().unwrap();
+        state.broadcast(
+            &session_id,
+            vec![
+                ("type".into(), str_value("event")),
+                ("event".into(), str_value("tab_restarted")),
+                ("session_id".into(), str_value(session_id.clone())),
+                ("tab_id".into(), str_value(tab_id.clone())),
+                ("title".into(), str_value(source.title.clone())),
+                ("cwd".into(), str_value(source.cwd.clone())),
+            ],
+        );
+    }
+    Ok(vec![
+        ("session_id".into(), str_value(session_id)),
+        ("tab_id".into(), str_value(tab_id)),
+    ])
+}
+
+/// Spawn a Core-owned human shell session. `tab_id` empty means
+/// a brand-new tab (its id derives from the new session);
+/// a restart passes the existing tab id and title through.
+fn spawn_human_session(
+    state: &SharedState,
+    project_id: &str,
+    cwd: &str,
+    size: TerminalSize,
+    tab_id: &str,
+    title: &str,
+) -> Result<String, String> {
+    let project_id = project_id.to_string();
+    let cwd = cwd.to_string();
     let (session_id, data_dir) = {
         let mut state = state.lock().unwrap();
         state.touch();
@@ -765,11 +826,19 @@ fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<Event
             state.data_dir.clone(),
         )
     };
+    let tab_id = if tab_id.is_empty() {
+        format!("human:{session_id}")
+    } else {
+        tab_id.to_string()
+    };
     // Shell integration (M4): attribution and the per-session
     // history inbox travel via environment; the init script is
-    // dot-sourced inside this session only.
+    // dot-sourced inside this session only. History records
+    // carry the stable tab id so a restarted tab keeps one
+    // history stream across sessions.
     let mut env = vec![
         ("TERMLINK_SESSION_ID".to_string(), session_id.clone()),
+        ("TERMLINK_TAB_ID".to_string(), tab_id.clone()),
         ("TERMLINK_PROJECT_ID".to_string(), project_id.clone()),
     ];
     let mut init_script = None;
@@ -810,7 +879,8 @@ fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<Event
             exit_code: None,
             lease_owner: "human".into(),
             tty: false,
-            title: String::new(),
+            title: title.to_string(),
+            tab_id,
         });
         state.sessions.insert(
             session_id.clone(),
@@ -823,7 +893,7 @@ fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<Event
         );
     }
     spawn_human_pump(Arc::clone(state), session_id.clone());
-    Ok(vec![("session_id".into(), str_value(session_id))])
+    Ok(session_id)
 }
 
 /// Ingest new shell-integration records from one session's
@@ -907,10 +977,20 @@ fn list_history(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, S
     let read = store.read_history().map_err(|e| e.to_string())?;
     let limit = field_int(frame, "limit");
     let limit = if limit > 0 { limit as usize } else { 500 };
-    let hits = search_history(
-        &read.records,
-        field_str(frame, "query"),
-        field_str(frame, "source"),
+    // Optional per-tab filter: accepted identifiers (stable
+    // tab id plus legacy session ids), comma-joined.
+    let accepted_ids: Vec<String> = field_str(frame, "tab_ids")
+        .split(',')
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let hits = filter_history_by_tab_ids(
+        search_history(
+            &read.records,
+            field_str(frame, "query"),
+            field_str(frame, "source"),
+        ),
+        &accepted_ids,
     );
     let jsonl = hits
         .into_iter()
@@ -1097,6 +1177,7 @@ fn register_codex_session(state: &SharedState, frame: &JsonObject) -> Result<Eve
         lease_owner: "codex".into(),
         tty: matches!(frame.get("tty"), Some(JsonValue::Bool(true))),
         title: inherited_title,
+        tab_id: String::new(),
     });
     let record = state
         .ledger
@@ -1204,7 +1285,7 @@ fn finish_session(state: &SharedState, frame: &JsonObject) -> Result<EventFrame,
                 },
                 ts_ms: record.created_ms,
                 project_id: record.project_id.clone(),
-                tab_id: record.session_id.clone(),
+                tab_id: tab_id_for(record),
                 shell: "pwsh".into(),
                 cwd_before: record.cwd.clone(),
                 command: record.command.clone(),
@@ -1632,12 +1713,37 @@ fn close_session(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, 
     // drop) and its job tree; Codex sessions are only unregistered
     // here, their execution belongs to the Proxy.
     state.sessions.remove(&session_id);
-    // Forget the ledger record too: keeping it (even marked
+    // Forget the ledger records too: keeping them (even marked
     // interrupted/exited) made aggregate_tabs keep reporting
     // the human tab as visible, so a tab closed with the x
-    // button revived on the next list refresh/reconnect.
-    // Command history lives in the separate history store.
-    state.ledger.remove(&session_id);
+    // button revived on the next list refresh/reconnect. A
+    // restarted tab has several sessions under one tab id;
+    // closing forgets all of them. Command history lives in
+    // the separate history store.
+    let closing_tab = state
+        .ledger
+        .records
+        .iter()
+        .find(|record| record.session_id == session_id && record.kind == SessionKind::Human)
+        .map(tab_id_for);
+    match closing_tab {
+        Some(tab_id) => {
+            let ids: Vec<String> = state
+                .ledger
+                .records
+                .iter()
+                .filter(|record| tab_id_for(record) == tab_id)
+                .map(|record| record.session_id.clone())
+                .collect();
+            for id in ids {
+                state.sessions.remove(&id);
+                state.ledger.remove(&id);
+            }
+        }
+        None => {
+            state.ledger.remove(&session_id);
+        }
+    }
     state.broadcast(
         &session_id,
         session_event(&session_id, SessionState::Interrupted, None),

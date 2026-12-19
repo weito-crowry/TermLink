@@ -24,7 +24,10 @@ use termlink_terminal::{
 };
 
 use termlink_core::settings::{load_settings, merge_settings, save_settings};
-use termlink_core::{search_history, AppSettings, DataStore, HistoryRecord, RecordingFilter};
+use termlink_core::{
+    filter_history_by_tab_ids, search_history, AppSettings, DataStore, HistoryRecord,
+    RecordingFilter,
+};
 
 use termlink_proxy::registration::{check, register, unregister, RegistrationOptions};
 
@@ -591,6 +594,11 @@ struct App {
     history_filter_substrings: String,
     history_corrupt: i64,
     history_target: String,
+    /// Per-tab history filter (「このタブのみ」): captured tab
+    /// label plus every identifier its records may carry.
+    history_tab_only: bool,
+    history_tab_label: String,
+    history_tab_ids: Vec<String>,
     /// History re-run waiting for a just-requested human tab
     /// to be created by Core; executed in that new tab.
     pending_rerun: Option<HistoryRecord>,
@@ -662,6 +670,9 @@ impl App {
             history_filter_substrings: String::new(),
             history_corrupt: 0,
             history_target: String::new(),
+            history_tab_only: false,
+            history_tab_label: String::new(),
+            history_tab_ids: Vec::new(),
             pending_rerun: None,
             data_dir: if is_selftest {
                 Some(std::env::temp_dir().join(format!("termlink-selftest-{}", std::process::id())))
@@ -823,12 +834,26 @@ impl App {
         }
     }
 
-    fn spawn_local_tab(&mut self, cwd: Option<PathBuf>, project_id: &str) -> Option<Tab> {
+    /// Spawn a local-fallback shell session. `tab_id` is the
+    /// stable tab identity recorded in history; empty derives
+    /// it from the new session id.
+    fn spawn_local_session(
+        &mut self,
+        cwd: Option<PathBuf>,
+        project_id: &str,
+        tab_id: &str,
+    ) -> Option<(Session, String, Option<PathBuf>)> {
         let ctx = self.ctx.clone();
         self.local_counter += 1;
         let session_id = format!("local-{}-{}", std::process::id(), self.local_counter);
+        let tab_id = if tab_id.is_empty() {
+            format!("human:{session_id}")
+        } else {
+            tab_id.to_string()
+        };
         let mut env = vec![
             ("TERMLINK_SESSION_ID".to_string(), session_id.clone()),
+            ("TERMLINK_TAB_ID".to_string(), tab_id),
             ("TERMLINK_PROJECT_ID".to_string(), project_id.to_string()),
         ];
         let mut init_script = None;
@@ -851,25 +876,96 @@ impl App {
             }
         }
         let config = SessionConfig {
-            cwd: cwd.clone(),
+            cwd,
             env,
             init_script,
         };
         match Session::spawn(TerminalSize::default(), &config, move || {
             ctx.request_repaint();
         }) {
-            Ok(session) => {
-                let mut tab = Tab::local(String::new(), session, cwd);
-                tab.project_id = project_id.to_string();
-                tab.session_id = Some(session_id);
-                tab.history_inbox = history_inbox;
-                Some(tab)
-            }
+            Ok(session) => Some((session, session_id, history_inbox)),
             Err(e) => {
                 self.spawn_error = Some(e);
                 None
             }
         }
+    }
+
+    fn spawn_local_tab(&mut self, cwd: Option<PathBuf>, project_id: &str) -> Option<Tab> {
+        let (session, session_id, history_inbox) =
+            self.spawn_local_session(cwd.clone(), project_id, "")?;
+        let mut tab = Tab::local(String::new(), session, cwd);
+        tab.project_id = project_id.to_string();
+        tab.tab_id = format!("human:{session_id}");
+        tab.session_ids = vec![session_id.clone()];
+        tab.session_id = Some(session_id);
+        tab.history_inbox = history_inbox;
+        Some(tab)
+    }
+
+    /// Whether a tab may be restarted in place: ended human
+    /// tabs only. Running tabs and Codex tabs never restart.
+    fn tab_can_restart(kind: TabKind, running: bool) -> bool {
+        kind == TabKind::Human && !running
+    }
+
+    /// Restart an ended human tab in place: same tab identity,
+    /// name, project, cwd and history linkage, new shell
+    /// session. Remote tabs go through Core (shared by every
+    /// window, survives Core/GUI restarts); local fallback tabs
+    /// respawn in this window.
+    fn restart_tab_at(&mut self, project_index: usize, index: usize) {
+        let Some(tab) = self
+            .projects
+            .get(project_index)
+            .and_then(|project| project.tabs.get(index))
+        else {
+            return;
+        };
+        if !Self::tab_can_restart(tab.kind, tab.running()) {
+            return;
+        }
+        if tab.commands.is_some() && !tab.tab_id.is_empty() {
+            let size = tab.size();
+            let tab_id = tab.tab_id.clone();
+            if let Some(core) = &self.core {
+                let _ = core.commands.send(CoreCommand::RestartTab {
+                    tab_id,
+                    cols: size.columns,
+                    rows: size.rows,
+                });
+                self.notice = Some("タブを再開しています".into());
+            }
+            return;
+        }
+        // Local fallback: respawn under the same tab identity.
+        let cwd = tab.cwd.clone();
+        let project_id = self.projects[project_index].project_id.clone();
+        let tab_id = if tab.tab_id.is_empty() {
+            tab.session_id
+                .as_deref()
+                .map(|id| format!("human:{id}"))
+                .unwrap_or_default()
+        } else {
+            tab.tab_id.clone()
+        };
+        let Some((session, session_id, history_inbox)) =
+            self.spawn_local_session(cwd, &project_id, &tab_id)
+        else {
+            return;
+        };
+        let tab = &mut self.projects[project_index].tabs[index];
+        tab.backend = Backend::Local(session);
+        tab.tab_id = tab_id;
+        if !tab.session_ids.contains(&session_id) {
+            tab.session_ids.push(session_id.clone());
+        }
+        tab.session_id = Some(session_id);
+        tab.state = "running".into();
+        tab.exit_code = None;
+        tab.history_inbox = history_inbox;
+        self.projects[project_index].active_tab = index;
+        self.notice = Some("タブを再開しました".into());
     }
 
     fn add_project_local(&mut self) {
@@ -1477,6 +1573,39 @@ impl App {
                 self.history_corrupt = corrupt_lines;
             }
             CoreEvent::TabState { jsonl } => self.apply_tab_state(&jsonl),
+            CoreEvent::TabRestarted {
+                tab_id,
+                session_id,
+                title,
+                cwd,
+            } => {
+                let mut snapshot = None;
+                for project in &mut self.projects {
+                    for tab in &mut project.tabs {
+                        if tab.tab_id == tab_id {
+                            if !tab.session_ids.contains(&session_id) {
+                                tab.session_ids.push(session_id.clone());
+                            }
+                            tab.session_id = Some(session_id.clone());
+                            tab.state = "running".into();
+                            tab.exit_code = None;
+                            tab.title = title.clone();
+                            if !cwd.is_empty() {
+                                tab.cwd = Some(PathBuf::from(&cwd));
+                            }
+                            snapshot = Some(session_id.clone());
+                        }
+                    }
+                }
+                if let Some(session_id) = snapshot {
+                    self.request_snapshot(&session_id);
+                    self.notice = Some("タブを再開しました".into());
+                } else if let Some(core) = &self.core {
+                    // Tab not in this window yet: refresh the list
+                    // so it appears with the new session.
+                    let _ = core.commands.send(CoreCommand::RefreshList);
+                }
+            }
             CoreEvent::TabRenamed { tab_id, title } => {
                 for project in &mut self.projects {
                     for tab in &mut project.tabs {
@@ -1707,7 +1836,9 @@ impl App {
         };
         let tab_id = tab.tab_id.clone();
         let stored = tab.title.clone();
-        if !tab_id.is_empty() {
+        // Local fallback tabs keep the name in memory only;
+        // Core does not know their tab id.
+        if !tab_id.is_empty() && tab.commands.is_some() {
             if let Some(core) = &self.core {
                 let _ = core.commands.send(CoreCommand::RenameTab {
                     tab_id,
@@ -1774,8 +1905,80 @@ impl App {
             .filter(|tab| tab.kind == TabKind::Human && tab.running())
             .map(Self::tab_key)
             .unwrap_or_default();
+        if self.history_tab_only {
+            // 「このタブのみ」always means the tab active when
+            // the history opens.
+            self.capture_history_tab_filter();
+        }
         self.history_open = true;
         self.refresh_history();
+    }
+
+    /// Every identifier a tab's history records may carry: the
+    /// stable tab id, each session id (legacy records used the
+    /// session id as tab_id), and the human tab-id form of
+    /// each session.
+    fn history_tab_accepted_ids(tab_id: &str, session_ids: &[String]) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        let mut push = |id: String| {
+            if !id.is_empty() && !ids.contains(&id) {
+                ids.push(id);
+            }
+        };
+        push(tab_id.to_string());
+        for session_id in session_ids {
+            push(session_id.clone());
+            push(format!("human:{session_id}"));
+        }
+        ids
+    }
+
+    /// Capture the active tab as the history filter target.
+    /// Returns false (and clears the filter) when the active
+    /// tab has no identity to filter by.
+    fn capture_history_tab_filter(&mut self) -> bool {
+        let captured = self
+            .projects
+            .get(self.active_project)
+            .and_then(|project| {
+                project
+                    .tabs
+                    .get(project.active_tab)
+                    .map(|tab| (project.name.clone(), tab))
+            })
+            .map(|(project_name, tab)| {
+                let mut session_ids = tab.session_ids.clone();
+                if let Some(session_id) = &tab.session_id {
+                    if !session_ids.contains(session_id) {
+                        session_ids.push(session_id.clone());
+                    }
+                }
+                (
+                    format!("{} / {}", project_name, tab.display_title()),
+                    Self::history_tab_accepted_ids(&tab.tab_id, &session_ids),
+                )
+            });
+        match captured {
+            Some((label, ids)) if !ids.is_empty() => {
+                self.history_tab_label = label;
+                self.history_tab_ids = ids;
+                true
+            }
+            _ => {
+                self.history_tab_only = false;
+                self.history_tab_label.clear();
+                self.history_tab_ids.clear();
+                false
+            }
+        }
+    }
+
+    fn history_tab_filter_ids(&self) -> Vec<String> {
+        if self.history_tab_only {
+            self.history_tab_ids.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     fn refresh_history(&mut self) {
@@ -1784,6 +1987,7 @@ impl App {
                 let _ = core.commands.send(CoreCommand::ListHistory {
                     query: self.history_query.clone(),
                     source: self.history_source.clone(),
+                    tab_ids: self.history_tab_filter_ids(),
                 });
                 return;
             }
@@ -1819,12 +2023,14 @@ impl App {
         }
         if let Ok(read) = store.read_history() {
             self.history_corrupt = read.corrupt_lines as i64;
-            self.history_records =
-                search_history(&read.records, &self.history_query, &self.history_source)
-                    .into_iter()
-                    .take(500)
-                    .cloned()
-                    .collect();
+            self.history_records = filter_history_by_tab_ids(
+                search_history(&read.records, &self.history_query, &self.history_source),
+                &self.history_tab_filter_ids(),
+            )
+            .into_iter()
+            .take(500)
+            .cloned()
+            .collect();
         }
         self.history_filter_projects = filter.excluded_projects.join(", ");
         self.history_filter_substrings = filter.excluded_substrings.join(", ");
@@ -1838,6 +2044,7 @@ impl App {
                     record_id: record_id.to_string(),
                     query: self.history_query.clone(),
                     source: self.history_source.clone(),
+                    tab_ids: self.history_tab_filter_ids(),
                 });
                 return;
             }
@@ -1856,6 +2063,7 @@ impl App {
                     pinned,
                     query: self.history_query.clone(),
                     source: self.history_source.clone(),
+                    tab_ids: self.history_tab_filter_ids(),
                 });
                 return;
             }
@@ -1885,6 +2093,7 @@ impl App {
                     filter: self.history_filter.clone(),
                     query: self.history_query.clone(),
                     source: self.history_source.clone(),
+                    tab_ids: self.history_tab_filter_ids(),
                 });
                 return;
             }
@@ -3409,6 +3618,7 @@ impl App {
     fn history_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let mut refresh = false;
+        let mut tab_filter_changed = false;
         let mut save_filter = false;
         let mut rerun: Option<HistoryRecord> = None;
         let mut delete: Option<String> = None;
@@ -3471,6 +3681,17 @@ impl App {
                         });
                     if targets.is_empty() {
                         ui.label("人間用タブがありません");
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut self.history_tab_only, "このタブのみ")
+                        .changed()
+                    {
+                        tab_filter_changed = true;
+                    }
+                    if self.history_tab_only {
+                        ui.label(format!("対象: {}", self.history_tab_label));
                     }
                 });
                 ui.separator();
@@ -3536,7 +3757,11 @@ impl App {
                             ui.separator();
                         }
                         if self.history_records.is_empty() {
-                            ui.label("履歴がありません。コマンドを実行すると記録されます。");
+                            if self.history_tab_only {
+                                ui.label("このタブの履歴がありません。");
+                            } else {
+                                ui.label("履歴がありません。コマンドを実行すると記録されます。");
+                            }
                         }
                     });
                 ui.separator();
@@ -3563,6 +3788,15 @@ impl App {
                 });
             });
         self.history_open = open;
+        if tab_filter_changed {
+            if self.history_tab_only {
+                self.capture_history_tab_filter();
+            } else {
+                self.history_tab_label.clear();
+                self.history_tab_ids.clear();
+            }
+            refresh = true;
+        }
         if refresh {
             self.refresh_history();
         }
@@ -3699,6 +3933,7 @@ impl eframe::App for App {
         // (M3) stays above it.
         let mut close_tab: Option<usize> = None;
         let mut rename_tab: Option<usize> = None;
+        let mut restart_tab: Option<usize> = None;
         let mut add_tab = false;
         let mut handover = false;
         // The tab bar was drawn directly on the dark root
@@ -3733,7 +3968,7 @@ impl eframe::App for App {
                     let tab = &project.tabs[index];
                     let exited = !tab.running();
                     let title = if tab.state == "exited_unrecorded" {
-                        format!("{} (終了通知なし)", tab.display_title())
+                        format!("{} (終了・記録なし)", tab.display_title())
                     } else if exited {
                         format!("{} (終了)", tab.display_title())
                     } else {
@@ -3754,9 +3989,14 @@ impl eframe::App for App {
                     if response.double_clicked() {
                         rename_tab = Some(index);
                     }
+                    let can_restart = Self::tab_can_restart(tab.kind, tab.running());
                     response.context_menu(|ui| {
                         if ui.button("名前を変更").clicked() {
                             rename_tab = Some(index);
+                            ui.close();
+                        }
+                        if can_restart && ui.button("このタブで再開").clicked() {
+                            restart_tab = Some(index);
                             ui.close();
                         }
                     });
@@ -3774,6 +4014,14 @@ impl eframe::App for App {
                     .unwrap_or(false);
                 if active_is_codex && ui.button("人間用タブで引き継ぐ").clicked() {
                     handover = true;
+                }
+                let active_can_restart = self.projects[self.active_project]
+                    .tabs
+                    .get(self.projects[self.active_project].active_tab)
+                    .map(|tab| Self::tab_can_restart(tab.kind, tab.running()))
+                    .unwrap_or(false);
+                if active_can_restart && ui.button("このタブで再開").clicked() {
+                    restart_tab = Some(self.projects[self.active_project].active_tab);
                 }
                 if let Some(error) = &self.spawn_error {
                     ui.colored_label(
@@ -3796,6 +4044,10 @@ impl eframe::App for App {
         if let Some(index) = rename_tab {
             let project_index = self.active_project;
             self.begin_rename_tab(project_index, index);
+        }
+        if let Some(index) = restart_tab {
+            let project_index = self.active_project;
+            self.restart_tab_at(project_index, index);
         }
         ui.separator();
         self.codex_control_bar(ui);
@@ -4315,6 +4567,26 @@ mod tests {
             Some("human:a".into())
         );
         assert_eq!(App::resolve_history_target(&[], "", ""), None);
+    }
+
+    #[test]
+    fn history_tab_filter_ids_cover_stable_and_legacy() {
+        let ids = App::history_tab_accepted_ids("human:s1", &keys(&["s1", "s2"]));
+        // Stable tab id, both session ids (legacy records), and
+        // their human tab-id forms; no duplicates.
+        assert_eq!(ids, keys(&["human:s1", "s1", "s2", "human:s2"]));
+        // Codex tab: group id plus session ids.
+        let ids = App::history_tab_accepted_ids("codex:proj:t1", &keys(&["c1"]));
+        assert_eq!(ids, keys(&["codex:proj:t1", "c1", "human:c1"]));
+        assert!(App::history_tab_accepted_ids("", &[]).is_empty());
+    }
+
+    #[test]
+    fn only_ended_human_tabs_can_restart() {
+        assert!(App::tab_can_restart(TabKind::Human, false));
+        assert!(!App::tab_can_restart(TabKind::Human, true));
+        assert!(!App::tab_can_restart(TabKind::Codex, false));
+        assert!(!App::tab_can_restart(TabKind::Codex, true));
     }
 
     #[test]
