@@ -227,6 +227,22 @@ impl Ledger {
         self.save();
     }
 
+    /// Forget a session entirely (tab closed by the user).
+    /// Keeping the record made aggregate_tabs report the human
+    /// tab as visible forever, so it revived on every list
+    /// refresh/reconnect after being closed with the x button.
+    pub fn remove(&mut self, session_id: &str) -> bool {
+        let before = self.records.len();
+        self.records
+            .retain(|record| record.session_id != session_id);
+        if self.records.len() != before {
+            self.save();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn get_mut(&mut self, session_id: &str) -> Option<&mut SessionRecord> {
         self.records
             .iter_mut()
@@ -274,5 +290,16 @@ mod tests {
         assert_eq!(reloaded.records.len(), 1);
         assert_eq!(reloaded.records[0].state, SessionState::ExitedUnrecorded);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_forgets_closed_session() {
+        let mut ledger = Ledger {
+            path: None,
+            records: vec![record(SessionState::ExitedUnrecorded)],
+        };
+        assert!(ledger.remove("s-1"));
+        assert!(ledger.records.is_empty());
+        assert!(!ledger.remove("s-1"));
     }
 }

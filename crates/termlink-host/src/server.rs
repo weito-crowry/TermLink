@@ -1614,13 +1614,12 @@ fn close_session(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, 
     // drop) and its job tree; Codex sessions are only unregistered
     // here, their execution belongs to the Proxy.
     state.sessions.remove(&session_id);
-    if let Some(record) = state.ledger.get_mut(&session_id) {
-        if record.state == SessionState::Running {
-            record.state = SessionState::Interrupted;
-            record.finished_ms = now_ms();
-        }
-    }
-    state.ledger.save();
+    // Forget the ledger record too: keeping it (even marked
+    // interrupted/exited) made aggregate_tabs keep reporting
+    // the human tab as visible, so a tab closed with the x
+    // button revived on the next list refresh/reconnect.
+    // Command history lives in the separate history store.
+    state.ledger.remove(&session_id);
     state.broadcast(
         &session_id,
         session_event(&session_id, SessionState::Interrupted, None),

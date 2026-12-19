@@ -35,13 +35,25 @@ use crate::core_gui::{CoreCommand, CoreEvent, CoreLink, HeldItem};
 /// sessions get the same script from the Core side.
 const PWSH_INIT: &str = include_str!("../../../shell/pwsh-init.ps1");
 
-/// Warning text colour readable on both UI themes (plain
-/// yellow is unreadable on the light theme).
-/// Explicit high-contrast text colour for the Codex tab
-/// metadata bar, which is painted on a themed panel over the
-/// dark terminal backdrop. Theme weak/default colours were
-/// unreadable there in the light theme.
-fn metadata_text_color(dark_mode: bool) -> egui::Color32 {
+/// Explicit UI palette for bars painted outside themed panels.
+///
+/// The root Ui background stays dark in both themes (the terminal
+/// backdrop), while menu/status panels and windows follow the UI
+/// theme. Anything drawn directly on the root background with
+/// theme default text therefore sank into black in the light
+/// theme (tab bar, 2026-12-19 feedback). Bars now paint an
+/// explicit fill and force explicit text/selection colours, and
+/// accent colours are chosen per theme instead of fixed bright
+/// values that wash out on light fills.
+fn bar_fill(dark_mode: bool) -> egui::Color32 {
+    if dark_mode {
+        egui::Color32::from_rgb(0x23, 0x23, 0x23)
+    } else {
+        egui::Color32::from_rgb(0xf2, 0xf2, 0xf2)
+    }
+}
+
+fn bar_text_color(dark_mode: bool) -> egui::Color32 {
     if dark_mode {
         egui::Color32::from_rgb(0xf2, 0xf2, 0xf2)
     } else {
@@ -49,14 +61,85 @@ fn metadata_text_color(dark_mode: bool) -> egui::Color32 {
     }
 }
 
+fn selected_tab_fill(dark_mode: bool) -> egui::Color32 {
+    if dark_mode {
+        egui::Color32::from_rgb(0x33, 0x50, 0x7e)
+    } else {
+        egui::Color32::from_rgb(0xbd, 0xd7, 0xf2)
+    }
+}
+
+/// Running/Codex accent, readable on both bar fills.
+fn accent_color(dark_mode: bool) -> egui::Color32 {
+    if dark_mode {
+        egui::Color32::from_rgb(0x3f, 0xd6, 0x8f)
+    } else {
+        egui::Color32::from_rgb(0x0b, 0x6e, 0x3f)
+    }
+}
+
+/// Finished/disconnected dot, readable on both bar fills.
+fn muted_dot_color(dark_mode: bool) -> egui::Color32 {
+    if dark_mode {
+        egui::Color32::from_rgb(0xa8, 0xa8, 0xa8)
+    } else {
+        egui::Color32::from_rgb(0x55, 0x55, 0x55)
+    }
+}
+
+fn error_color(dark_mode: bool) -> egui::Color32 {
+    if dark_mode {
+        egui::Color32::from_rgb(0xff, 0x8a, 0x80)
+    } else {
+        egui::Color32::from_rgb(0xb0, 0x00, 0x20)
+    }
+}
+
+/// Human badge in the history window (light blue washed out on
+/// the light window fill).
+fn human_badge_color(dark_mode: bool) -> egui::Color32 {
+    if dark_mode {
+        egui::Color32::LIGHT_BLUE
+    } else {
+        egui::Color32::from_rgb(0x0b, 0x4f, 0x9e)
+    }
+}
+
+/// Paint a bar on an explicit fill with explicit text and
+/// selection colours, independent of the root background.
+fn bar_frame(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::new()
+        .fill(bar_fill(ui.visuals().dark_mode))
+        .inner_margin(egui::Margin::symmetric(4, 2))
+}
+
+fn style_bar(ui: &mut egui::Ui) {
+    let dark_mode = ui.visuals().dark_mode;
+    ui.style_mut().visuals.override_text_color = Some(bar_text_color(dark_mode));
+    ui.style_mut().visuals.selection.bg_fill = selected_tab_fill(dark_mode);
+    ui.style_mut().visuals.selection.stroke = egui::Stroke::new(1.0, bar_text_color(dark_mode));
+}
+
+/// Explicit high-contrast text colour for the Codex tab
+/// metadata bar, which is painted on a themed panel over the
+/// dark terminal backdrop. Theme weak/default colours were
+/// unreadable there in the light theme.
+fn metadata_text_color(dark_mode: bool) -> egui::Color32 {
+    bar_text_color(dark_mode)
+}
+
 /// Warning text colour readable on both UI themes (plain
 /// yellow is unreadable on the light theme).
-fn warning_color(ui: &egui::Ui) -> egui::Color32 {
-    if ui.visuals().dark_mode {
+fn warning_color_for(dark_mode: bool) -> egui::Color32 {
+    if dark_mode {
         egui::Color32::YELLOW
     } else {
         egui::Color32::from_rgb(0x9a, 0x5b, 0x00)
     }
+}
+
+fn warning_color(ui: &egui::Ui) -> egui::Color32 {
+    warning_color_for(ui.visuals().dark_mode)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -863,6 +946,24 @@ impl App {
         if project.active_tab >= project.tabs.len() && !project.tabs.is_empty() {
             project.active_tab = project.tabs.len() - 1;
         }
+        // Tombstone every closed tab in this window: a session
+        // list fetched before the close reached Core must not
+        // resurrect it on the next refresh/reconnect. Human
+        // tabs are also forgotten by Core (close_session drops
+        // the ledger record); Codex tabs stay hidden here.
+        let tombstone = if !tab.tab_id.is_empty() {
+            tab.tab_id.clone()
+        } else if let Some(session_id) = &tab.session_id {
+            match tab.kind {
+                TabKind::Human => format!("human:{session_id}"),
+                TabKind::Codex => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        if !tombstone.is_empty() {
+            self.hidden_tab_ids.insert(tombstone);
+        }
         match tab.kind {
             TabKind::Human => {
                 // Remote human tab: closing ends the Core-owned
@@ -949,6 +1050,27 @@ impl App {
             .collect();
         let mut restored_human = false;
         let mut snapshot_requests: Vec<String> = Vec::new();
+        // Prune remote human tabs Core no longer reports: closing
+        // a human tab forgets its ledger record, so another
+        // window closing it (or this window before a reconnect)
+        // must not leave a zombie tab behind. Local fallback
+        // tabs and Codex tabs (window-local hiding) are kept.
+        let reported: HashSet<&str> = tabs
+            .iter()
+            .filter(|group| group.visible)
+            .map(|group| group.tab_id.as_str())
+            .collect();
+        for project in &mut self.projects {
+            project.tabs.retain(|tab| {
+                !(tab.kind == TabKind::Human
+                    && tab.commands.is_some()
+                    && !tab.tab_id.is_empty()
+                    && !reported.contains(tab.tab_id.as_str()))
+            });
+            if project.active_tab >= project.tabs.len() && !project.tabs.is_empty() {
+                project.active_tab = project.tabs.len() - 1;
+            }
+        }
         for group in tabs.iter().filter(|group| group.visible) {
             if self.hidden_tab_ids.contains(&group.tab_id) {
                 continue;
@@ -2267,27 +2389,31 @@ impl App {
         }
         let mut run = false;
         let mut close = false;
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.label("検索:");
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.search_text)
-                    .desired_width(240.0)
-                    .hint_text("スクロールバックを検索"),
-            );
-            edit.request_focus();
-            if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                run = true;
-            }
-            if ui.button("次へ").clicked() {
-                run = true;
-            }
-            if ui.button("閉じる").clicked() {
-                close = true;
-            }
-            if let Some(status) = &self.search_status {
-                ui.label(status.clone());
-            }
+        let frame = bar_frame(ui);
+        egui::Panel::top("search_bar").frame(frame).show(ui, |ui| {
+            style_bar(ui);
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label("検索:");
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.search_text)
+                        .desired_width(240.0)
+                        .hint_text("スクロールバックを検索"),
+                );
+                edit.request_focus();
+                if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    run = true;
+                }
+                if ui.button("次へ").clicked() {
+                    run = true;
+                }
+                if ui.button("閉じる").clicked() {
+                    close = true;
+                }
+                if let Some(status) = &self.search_status {
+                    ui.label(status.clone());
+                }
+            });
         });
         if run {
             self.run_search();
@@ -2718,9 +2844,9 @@ impl App {
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let color = if self.core_connected {
-                    egui::Color32::from_rgb(0x3f, 0xd6, 0x8f)
+                    accent_color(ui.visuals().dark_mode)
                 } else {
-                    egui::Color32::GRAY
+                    muted_dot_color(ui.visuals().dark_mode)
                 };
                 ui.colored_label(color, "●");
                 ui.label(self.core_status.clone());
@@ -3177,7 +3303,7 @@ impl App {
                     ui.label(format!("{}件", self.history_records.len()));
                     if self.history_corrupt > 0 {
                         ui.colored_label(
-                            egui::Color32::YELLOW,
+                            warning_color(ui),
                             format!("破損行 {}", self.history_corrupt),
                         );
                     }
@@ -3211,10 +3337,11 @@ impl App {
                     .show(ui, |ui| {
                         for record in self.history_records.clone() {
                             ui.horizontal(|ui| {
+                                let dark_mode = ui.visuals().dark_mode;
                                 let (badge, color) = if record.source == "codex" {
-                                    ("Codex", egui::Color32::from_rgb(0x3f, 0xd6, 0x8f))
+                                    ("Codex", accent_color(dark_mode))
                                 } else {
-                                    ("人間", egui::Color32::LIGHT_BLUE)
+                                    ("人間", human_badge_color(dark_mode))
                                 };
                                 ui.colored_label(color, badge);
                                 if record.pinned {
@@ -3431,70 +3558,80 @@ impl eframe::App for App {
         let mut close_tab: Option<usize> = None;
         let mut add_tab = false;
         let mut handover = false;
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            let current = self.projects[self.active_project].name.clone();
-            egui::ComboBox::from_id_salt("project_selector")
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    for index in 0..self.projects.len() {
-                        let name = self.projects[index].name.clone();
-                        if ui
-                            .selectable_label(self.active_project == index, name)
-                            .clicked()
-                        {
-                            self.active_project = index;
+        // The tab bar was drawn directly on the dark root
+        // background with theme text: readable in dark, sunk
+        // in light. Paint it as an explicit bar panel instead.
+        let frame = bar_frame(ui);
+        egui::Panel::top("tab_bar").frame(frame).show(ui, |ui| {
+            style_bar(ui);
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                let current = self.projects[self.active_project].name.clone();
+                egui::ComboBox::from_id_salt("project_selector")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for index in 0..self.projects.len() {
+                            let name = self.projects[index].name.clone();
+                            if ui
+                                .selectable_label(self.active_project == index, name)
+                                .clicked()
+                            {
+                                self.active_project = index;
+                            }
                         }
-                    }
-                    ui.separator();
-                    if ui.button("+ Project").clicked() {
-                        self.add_project();
-                    }
-                });
-            ui.separator();
-            let project = &mut self.projects[self.active_project];
-            for index in 0..project.tabs.len() {
-                let tab = &project.tabs[index];
-                let exited = !tab.running();
-                let title = if tab.state == "exited_unrecorded" {
-                    format!("{} (終了通知なし)", tab.title)
-                } else if exited {
-                    format!("{} (終了)", tab.title)
-                } else {
-                    tab.title.clone()
-                };
-                if tab.kind == TabKind::Codex {
-                    let color = if tab.running() {
-                        egui::Color32::from_rgb(0x3f, 0xd6, 0x8f)
+                        ui.separator();
+                        if ui.button("+ Project").clicked() {
+                            self.add_project();
+                        }
+                    });
+                ui.separator();
+                let project = &mut self.projects[self.active_project];
+                for index in 0..project.tabs.len() {
+                    let tab = &project.tabs[index];
+                    let exited = !tab.running();
+                    let title = if tab.state == "exited_unrecorded" {
+                        format!("{} (終了通知なし)", tab.title)
+                    } else if exited {
+                        format!("{} (終了)", tab.title)
                     } else {
-                        egui::Color32::GRAY
+                        tab.title.clone()
                     };
-                    ui.colored_label(color, "●");
+                    if tab.kind == TabKind::Codex {
+                        let color = if tab.running() {
+                            accent_color(ui.visuals().dark_mode)
+                        } else {
+                            muted_dot_color(ui.visuals().dark_mode)
+                        };
+                        ui.colored_label(color, "●");
+                    }
+                    if ui
+                        .selectable_label(project.active_tab == index, title)
+                        .clicked()
+                    {
+                        project.active_tab = index;
+                    }
+                    if ui.small_button("×").clicked() {
+                        close_tab = Some(index);
+                    }
                 }
-                if ui
-                    .selectable_label(project.active_tab == index, title)
-                    .clicked()
-                {
-                    project.active_tab = index;
+                if ui.button("+").clicked() {
+                    add_tab = true;
                 }
-                if ui.small_button("×").clicked() {
-                    close_tab = Some(index);
+                let active_is_codex = self.projects[self.active_project]
+                    .tabs
+                    .get(self.projects[self.active_project].active_tab)
+                    .map(|tab| tab.kind == TabKind::Codex)
+                    .unwrap_or(false);
+                if active_is_codex && ui.button("人間用タブで引き継ぐ").clicked() {
+                    handover = true;
                 }
-            }
-            if ui.button("+").clicked() {
-                add_tab = true;
-            }
-            let active_is_codex = self.projects[self.active_project]
-                .tabs
-                .get(self.projects[self.active_project].active_tab)
-                .map(|tab| tab.kind == TabKind::Codex)
-                .unwrap_or(false);
-            if active_is_codex && ui.button("人間用タブで引き継ぐ").clicked() {
-                handover = true;
-            }
-            if let Some(error) = &self.spawn_error {
-                ui.colored_label(egui::Color32::RED, format!("spawn error: {error}"));
-            }
+                if let Some(error) = &self.spawn_error {
+                    ui.colored_label(
+                        error_color(ui.visuals().dark_mode),
+                        format!("spawn error: {error}"),
+                    );
+                }
+            });
         });
         if add_tab {
             self.add_tab();
@@ -3564,6 +3701,10 @@ impl eframe::App for App {
         if let Some(tab) = project.tabs.get(project.active_tab) {
             tab.draw_sized(ui, rect, &self.ime_preedit, cell_w, font_size);
         } else {
+            // Explicit terminal backdrop: the white hint must
+            // not depend on the root background staying dark.
+            ui.painter_at(rect)
+                .rect_filled(rect, 0.0, egui::Color32::from_rgb(0x1a, 0x1b, 0x26));
             ui.painter_at(rect).text(
                 rect.min,
                 egui::Align2::LEFT_TOP,
@@ -4036,6 +4177,62 @@ mod tests {
         ));
         // No pending create: never queue.
         assert!(!App::should_queue_rerun(false, &targets, "", "human:b"));
+    }
+
+    fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+        fn luminance(color: egui::Color32) -> f64 {
+            let channel = |value: u8| {
+                let value = value as f64 / 255.0;
+                if value <= 0.03928 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+        }
+        let (hi, lo) = {
+            let (x, y) = (luminance(a), luminance(b));
+            if x >= y {
+                (x, y)
+            } else {
+                (y, x)
+            }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn bar_palette_is_high_contrast_on_both_themes() {
+        // Tab/search bar text, selected tab, dots, badges and
+        // warning/error text must stay readable on the explicit
+        // bar fill in both themes (light theme tab text sank
+        // into the dark root background, 2026-12-19).
+        for dark_mode in [true, false] {
+            let fill = bar_fill(dark_mode);
+            let text = bar_text_color(dark_mode);
+            assert!(
+                contrast_ratio(text, fill) > 7.0,
+                "bar text dark={dark_mode}"
+            );
+            assert!(
+                contrast_ratio(text, selected_tab_fill(dark_mode)) > 4.5,
+                "selected tab dark={dark_mode}"
+            );
+            for (name, color) in [
+                ("accent", accent_color(dark_mode)),
+                ("muted dot", muted_dot_color(dark_mode)),
+                ("error", error_color(dark_mode)),
+                ("human badge", human_badge_color(dark_mode)),
+                ("warning", warning_color_for(dark_mode)),
+            ] {
+                assert!(
+                    contrast_ratio(color, fill) > 4.5,
+                    "{name} dark={dark_mode} ratio={}",
+                    contrast_ratio(color, fill)
+                );
+            }
+        }
     }
 
     #[test]
