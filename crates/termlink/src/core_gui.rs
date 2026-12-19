@@ -42,6 +42,13 @@ pub enum CoreEvent {
         state: String,
         exit_code: Option<i64>,
     },
+    /// Authoritative grid size set by the focused GUI window;
+    /// other windows adopt it for display (multi-GUI).
+    Resized {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
     Snapshot {
         session_id: String,
         snapshot_text: String,
@@ -666,6 +673,11 @@ fn map_event(frame: &termlink_core::json::JsonObject) -> Option<CoreEvent> {
             rewritten_command: field_str(frame, "rewritten_command").to_string(),
             cwd: field_str(frame, "cwd").to_string(),
             tty: matches!(frame.get("tty"), Some(JsonValue::Bool(true))),
+        }),
+        "session_resize" => Some(CoreEvent::Resized {
+            session_id: field_str(frame, "session_id").to_string(),
+            cols: field_int(frame, "cols").clamp(1, 1000) as u16,
+            rows: field_int(frame, "rows").clamp(1, 1000) as u16,
         }),
         "lease" => Some(CoreEvent::Lease {
             session_id: field_str(frame, "session_id").to_string(),

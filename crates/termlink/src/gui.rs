@@ -23,7 +23,7 @@ use termlink_terminal::{
     encode_key, Point, SelectionType, Session, Side, TermMode, TerminalSize, ViewSession,
 };
 
-use termlink_core::settings::{load_settings, save_settings};
+use termlink_core::settings::{load_settings, merge_settings, save_settings};
 use termlink_core::{search_history, AppSettings, DataStore, HistoryRecord, RecordingFilter};
 
 use termlink_proxy::registration::{check, register, unregister, RegistrationOptions};
@@ -34,6 +34,16 @@ use crate::core_gui::{CoreCommand, CoreEvent, CoreLink, HeldItem};
 /// under the data directory for local-fallback sessions. Core
 /// sessions get the same script from the Core side.
 const PWSH_INIT: &str = include_str!("../../../shell/pwsh-init.ps1");
+
+/// Warning text colour readable on both UI themes (plain
+/// yellow is unreadable on the light theme).
+fn warning_color(ui: &egui::Ui) -> egui::Color32 {
+    if ui.visuals().dark_mode {
+        egui::Color32::YELLOW
+    } else {
+        egui::Color32::from_rgb(0x9a, 0x5b, 0x00)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabKind {
@@ -191,6 +201,16 @@ impl Tab {
                     }
                 }
             }
+        }
+        self.last_size = size;
+    }
+
+    /// Adopt the authoritative grid size set by another GUI
+    /// window (or a snapshot) without sending a resize back:
+    /// this window renders that grid, scaled to fit if needed.
+    fn adopt_size(&mut self, size: TerminalSize) {
+        if let Backend::Remote(view) = &mut self.backend {
+            view.resize(size);
         }
         self.last_size = size;
     }
@@ -359,6 +379,8 @@ pub fn run(options: GuiOptions) -> Result<(), String> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 600.0])
+            .with_min_inner_size([480.0, 320.0])
+            .with_resizable(true)
             .with_title("TermLink"),
         ..Default::default()
     };
@@ -390,6 +412,9 @@ struct App {
     /// Persisted application settings (M7). Numeric defaults are
     /// provisional and stay unfinalised until the user decides.
     settings: AppSettings,
+    /// Settings as last loaded/saved by this GUI; the baseline
+    /// for multi-GUI merge-on-save.
+    settings_baseline: AppSettings,
     settings_open: bool,
     settings_message: Option<String>,
     settings_selftest_ok: bool,
@@ -410,6 +435,13 @@ struct App {
     pending_creates: HashMap<u64, PendingCreate>,
     hidden_tab_ids: HashSet<String>,
     notice: Option<String>,
+    /// Expiry for transient notices (copy confirmation). Other
+    /// notices stay until replaced.
+    notice_until: Option<Instant>,
+    /// The automatic first tab is requested at most once per GUI
+    /// lifetime, so a Core reconnect or list refresh can never
+    /// open an extra tab the user did not ask for.
+    auto_first_tab_requested: bool,
     /// Interrupt confirmation pending (session_id). Confirmation
     /// requirement is provisional (design 5.3, undecided).
     pending_interrupt: Option<String>,
@@ -458,6 +490,7 @@ impl App {
             selftest: selftest.map(SelfTest::new),
             next_project_number: 1,
             settings: AppSettings::default(),
+            settings_baseline: AppSettings::default(),
             settings_open: false,
             settings_message: None,
             settings_selftest_ok: false,
@@ -477,6 +510,8 @@ impl App {
             pending_creates: HashMap::new(),
             hidden_tab_ids: HashSet::new(),
             notice: None,
+            notice_until: None,
+            auto_first_tab_requested: false,
             pending_interrupt: None,
             pending_lease_confirm: None,
             history_open: false,
@@ -506,6 +541,7 @@ impl App {
         // and run one retention pass in the background.
         if let Some(dir) = app.data_dir.clone() {
             let (settings, error) = load_settings(&dir);
+            app.settings_baseline = settings.clone();
             app.settings = settings;
             if let Some(error) = error {
                 app.notice = Some(error);
@@ -566,8 +602,22 @@ impl App {
         self.settings = self.settings.clone().sanitized();
         self.settings.hidden_tab_ids = self.hidden_tab_ids.iter().cloned().collect();
         if let Some(dir) = &self.data_dir {
-            if let Err(error) = save_settings(dir, &self.settings) {
-                self.notice = Some(format!("設定を保存できませんでした: {error}"));
+            // Multi-GUI: reload and merge only this window's
+            // changes (relative to its baseline) so a stale copy
+            // here cannot overwrite another window's newer save.
+            // The write itself is atomic (temp file + rename).
+            let disk = load_settings(dir).0;
+            let merged = merge_settings(&self.settings_baseline, &self.settings, &disk);
+            match save_settings(dir, &merged) {
+                Ok(()) => {
+                    self.settings_baseline = merged.clone();
+                    self.settings = merged;
+                    self.hidden_tab_ids = self.settings.hidden_tab_ids.iter().cloned().collect();
+                    self.apply_theme();
+                }
+                Err(error) => {
+                    self.notice = Some(format!("設定を保存できませんでした: {error}"));
+                }
             }
         }
     }
@@ -595,10 +645,13 @@ impl App {
             self.hidden_tab_ids.len(),
         );
         if key != self.last_saved_selection && (!project_id.is_empty() || !tab_id.is_empty()) {
+            // Selection is window-local (2026-12-19 spec):
+            // recorded in memory only, never saved, so windows
+            // cannot overwrite each other's selection and a new
+            // window starts from the default selection.
             self.last_saved_selection = key;
             self.settings.active_project_id = project_id;
             self.settings.active_tab_id = tab_id;
-            self.persist_settings();
         }
     }
 
@@ -897,9 +950,14 @@ impl App {
             {
                 restored_human = true;
             }
-            let existing = self.projects[project_index]
-                .tabs
+            // Deduplicate across every project, not only the
+            // group's project: a tab created locally in one
+            // project must not be duplicated when a list refresh
+            // reports it under another project id.
+            let existing = self
+                .projects
                 .iter_mut()
+                .flat_map(|project| project.tabs.iter_mut())
                 .find(|tab| tab.tab_id == group.tab_id);
             match existing {
                 Some(tab) => {
@@ -960,7 +1018,12 @@ impl App {
         // the initial project. Reconnects with live sessions
         // restore instead of creating duplicates.
         let any_tab = self.projects.iter().any(|project| !project.tabs.is_empty());
-        if !restored_human && !any_tab && self.pending_creates.is_empty() {
+        if !restored_human
+            && !any_tab
+            && self.pending_creates.is_empty()
+            && !self.auto_first_tab_requested
+        {
+            self.auto_first_tab_requested = true;
             let cwd = self.projects[self.active_project].cwd.clone();
             let index = self.active_project;
             self.request_human_tab(index, cwd, None, true);
@@ -976,7 +1039,8 @@ impl App {
                 // Degrade: if nothing is open yet, open a local tab
                 // so the GUI is usable without Core.
                 let any_tab = self.projects.iter().any(|project| !project.tabs.is_empty());
-                if !any_tab && self.pending_creates.is_empty() {
+                if !any_tab && self.pending_creates.is_empty() && !self.auto_first_tab_requested {
+                    self.auto_first_tab_requested = true;
                     let cwd = self.projects[self.active_project].cwd.clone();
                     let project_id = self.projects[self.active_project].project_id.clone();
                     if let Some(tab) = self.spawn_local_tab(cwd, &project_id) {
@@ -1096,6 +1160,20 @@ impl App {
                     }
                 }
             }
+            CoreEvent::Resized {
+                session_id,
+                cols,
+                rows,
+            } => {
+                if let Some(tab) = self.find_tab_mut(&session_id) {
+                    if tab.session_id.as_deref() == Some(session_id.as_str()) {
+                        tab.adopt_size(TerminalSize {
+                            columns: cols,
+                            rows,
+                        });
+                    }
+                }
+            }
             CoreEvent::Snapshot {
                 session_id,
                 snapshot_text,
@@ -1114,6 +1192,14 @@ impl App {
                 if let Some(bundle) = SnapshotBundle::from_text(&snapshot_text) {
                     if let Some(tab) = self.find_tab_mut(&session_id) {
                         if tab.session_id.as_deref() == Some(session_id.as_str()) {
+                            // The snapshot grid is authoritative:
+                            // restoring its lines into a differently
+                            // sized grid wraps/shifts content and
+                            // misplaces the cursor.
+                            tab.adopt_size(TerminalSize {
+                                columns: bundle.current.columns.max(1),
+                                rows: bundle.current.rows.max(1),
+                            });
                             let lines: Vec<String> = bundle
                                 .current
                                 .lines
@@ -1320,15 +1406,9 @@ impl App {
                 ),
             ]));
         }
-        for tab_id in &self.hidden_tab_ids {
-            lines.push(termlink_core::json::encode_object(&[
-                ("kind", termlink_core::json::JsonValue::Str("hidden".into())),
-                (
-                    "tab_id",
-                    termlink_core::json::JsonValue::Str(tab_id.clone()),
-                ),
-            ]));
-        }
+        // Hidden Codex tabs are window-local and are not shared
+        // through Core tab state: hiding a tab in one window
+        // must not hide it in another or in a new window.
         let _ = core.commands.send(CoreCommand::SetTabState {
             jsonl: lines.join("\n"),
         });
@@ -1377,15 +1457,10 @@ impl App {
                         active_tab: 0,
                     });
                 }
-                "hidden" => {
-                    let tab_id = get("tab_id");
-                    if !tab_id.is_empty() {
-                        self.hidden_tab_ids.insert(tab_id.clone());
-                        for project in &mut self.projects {
-                            project.tabs.retain(|tab| tab.tab_id != tab_id);
-                        }
-                    }
-                }
+                // Hidden tabs are window-local; any legacy
+                // shared entries are ignored so a new window
+                // starts with every tab visible.
+                "hidden" => {}
                 _ => {}
             }
         }
@@ -1515,20 +1590,46 @@ impl App {
         self.refresh_history_local();
     }
 
+    /// Identity key for a tab, stable across tab insertions and
+    /// removals (unlike a project:tab index pair, which silently
+    /// points at a different tab when the tab space changes).
+    fn tab_key(tab: &Tab) -> String {
+        if !tab.tab_id.is_empty() {
+            tab.tab_id.clone()
+        } else if let Some(session_id) = &tab.session_id {
+            format!("session:{session_id}")
+        } else {
+            String::new()
+        }
+    }
+
     /// Human tabs that can receive a re-run, as (key, label).
+    /// Keys are tab identities, not positions.
     fn history_targets(&self) -> Vec<(String, String)> {
         let mut targets = Vec::new();
-        for (project_index, project) in self.projects.iter().enumerate() {
-            for (tab_index, tab) in project.tabs.iter().enumerate() {
+        for project in self.projects.iter() {
+            for tab in project.tabs.iter() {
                 if tab.kind == TabKind::Human && tab.running() {
-                    targets.push((
-                        format!("{project_index}:{tab_index}"),
-                        format!("{} / {}", project.name, tab.title),
-                    ));
+                    let key = Self::tab_key(tab);
+                    if !key.is_empty() {
+                        targets.push((key, format!("{} / {}", project.name, tab.title)));
+                    }
                 }
             }
         }
         targets
+    }
+
+    /// Locate a tab by identity key.
+    fn find_tab_position(&self, key: &str) -> Option<(usize, usize)> {
+        for (project_index, project) in self.projects.iter().enumerate() {
+            for (tab_index, tab) in project.tabs.iter().enumerate() {
+                if Self::tab_key(tab) == key {
+                    return Some((project_index, tab_index));
+                }
+            }
+        }
+        None
     }
 
     /// Explicit re-run: move to the recorded cwd, then send the
@@ -1536,32 +1637,27 @@ impl App {
     /// when available so they arrive as one edit buffer, then
     /// Enter executes. Nothing runs without this action.
     fn history_rerun(&mut self, record: &HistoryRecord) {
+        // Resolve the target by tab identity. The chosen tab is
+        // the one that both receives the command and becomes the
+        // visible tab; re-running never opens a new tab.
         let targets = self.history_targets();
+        let active_key = self
+            .projects
+            .get(self.active_project)
+            .and_then(|project| project.tabs.get(project.active_tab))
+            .map(Self::tab_key)
+            .unwrap_or_default();
         let key = if targets.iter().any(|(key, _)| *key == self.history_target) {
             self.history_target.clone()
+        } else if targets.iter().any(|(key, _)| *key == active_key) {
+            active_key
         } else {
-            // Default: active tab if human, else first human tab.
-            let active = format!(
-                "{}:{}",
-                self.active_project,
-                self.projects
-                    .get(self.active_project)
-                    .map(|project| project.active_tab)
-                    .unwrap_or(0)
-            );
-            if targets.iter().any(|(key, _)| *key == active) {
-                active
-            } else {
-                targets
-                    .first()
-                    .map(|(key, _)| key.clone())
-                    .unwrap_or_default()
-            }
+            targets
+                .first()
+                .map(|(key, _)| key.clone())
+                .unwrap_or_default()
         };
-        let Some((project_index, tab_index)) = key
-            .split_once(':')
-            .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
-        else {
+        let Some((project_index, tab_index)) = self.find_tab_position(&key) else {
             self.notice = Some("再実行先の人間用タブがありません".into());
             return;
         };
@@ -1629,6 +1725,12 @@ impl App {
         match text {
             Some(text) if !text.is_empty() => {
                 ctx.copy_text(text);
+                // Real-device feedback (2026-12-19): copying must
+                // be visible, since the clipboard change itself
+                // is not. Shown briefly in the status bar.
+                self.notice = Some("クリップボードにコピーしました".into());
+                self.notice_until = Some(Instant::now() + std::time::Duration::from_millis(2500));
+                ctx.request_repaint_after(std::time::Duration::from_millis(2600));
                 true
             }
             _ => false,
@@ -2057,6 +2159,7 @@ impl App {
         let mut run = false;
         let mut close = false;
         ui.horizontal(|ui| {
+            ui.add_space(8.0);
             ui.label("検索:");
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.search_text)
@@ -2116,42 +2219,59 @@ impl App {
         // shown, original first.
         if !command.is_empty() {
             ui.horizontal(|ui| {
-                ui.weak("元コマンド:");
+                ui.add_space(8.0);
+                ui.strong("元コマンド:");
                 ui.label(command.replace(['\r', '\n'], " ⏎ "));
             });
         }
         if !rewritten_command.is_empty() {
-            egui::CollapsingHeader::new("書換後コマンド（承認対象）")
-                .id_salt(("rewritten", &session_id))
-                .show(ui, |ui| {
-                    ui.label(rewritten_command.replace(['\r', '\n'], " ⏎ "));
-                });
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                egui::CollapsingHeader::new("書換後コマンド（承認対象）")
+                    .id_salt(("rewritten", &session_id))
+                    .show(ui, |ui| {
+                        ui.label(rewritten_command.replace(['\r', '\n'], " ⏎ "));
+                    });
+            });
         }
         if state == "exited_unrecorded" {
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                "終了通知が記録されていません（Core異常終了の可能性）。終了コードは不明です。",
-            );
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.colored_label(
+                    warning_color(ui),
+                    "終了通知が記録されていません（Core異常終了の可能性）。終了コードは不明です。",
+                );
+            });
         } else if !running {
-            ui.weak(format!(
-                "状態: {}{}",
-                state,
-                exit_code
-                    .map(|code| format!("（終了コード {code}）"))
-                    .unwrap_or_default()
-            ));
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(format!(
+                    "状態: {}{}",
+                    state,
+                    exit_code
+                        .map(|code| format!("（終了コード {code}）"))
+                        .unwrap_or_default()
+                ));
+            });
         }
         if tty {
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                "TTY経路: 出力はこのタブに中継されず、操作権による入力もできません。中断は可能です。",
-            );
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.colored_label(
+                    warning_color(ui),
+                    "TTY経路: 出力はこのタブに中継されず、操作権による入力もできません。中断は可能です。",
+                );
+            });
         } else if running {
-            ui.weak(
-                "非TTY経路ではCodex側stdinが開始直後にEOFになる場合があります。入力が必要な場合は操作権を取得して送信してください。",
-            );
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    "非TTY経路ではCodex側stdinが開始直後にEOFになる場合があります。入力が必要な場合は操作権を取得して送信してください。",
+                );
+            });
         }
         ui.horizontal(|ui| {
+            ui.add_space(8.0);
             ui.label(if lease_owner == "human" {
                 "操作権: 人間（入力可能）"
             } else {
@@ -2463,6 +2583,58 @@ impl App {
         }
     }
 
+    /// Bottom status bar (mockup): Core state, tab counts,
+    /// transient notice, history/settings buttons. Shown as a
+    /// bottom panel before the terminal area is laid out, so it
+    /// is always fully inside the window and the terminal takes
+    /// exactly the remaining space on resize. The previous
+    /// hand-reserved 24pt was smaller than separator + button
+    /// height, which clipped the bar at the initial size
+    /// (2026-12-19 real-device feedback).
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        if let Some(until) = self.notice_until {
+            if Instant::now() >= until {
+                self.notice = None;
+                self.notice_until = None;
+            }
+        }
+        egui::Panel::bottom("status_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let color = if self.core_connected {
+                    egui::Color32::from_rgb(0x3f, 0xd6, 0x8f)
+                } else {
+                    egui::Color32::GRAY
+                };
+                ui.colored_label(color, "●");
+                ui.label(self.core_status.clone());
+                let human = self
+                    .projects
+                    .iter()
+                    .flat_map(|project| project.tabs.iter())
+                    .filter(|tab| tab.kind == TabKind::Human)
+                    .count();
+                let codex_running = self
+                    .projects
+                    .iter()
+                    .flat_map(|project| project.tabs.iter())
+                    .filter(|tab| tab.kind == TabKind::Codex && tab.running())
+                    .count();
+                ui.label(format!("人間 {human} / Codex実行中 {codex_running}"));
+                if let Some(notice) = &self.notice {
+                    ui.label(notice.clone());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("設定").clicked() {
+                        self.open_settings();
+                    }
+                    if ui.button("履歴").clicked() {
+                        self.open_history();
+                    }
+                });
+            });
+        });
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.history_open {
             self.history_window(ctx);
@@ -2627,10 +2799,10 @@ impl App {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.weak(
-                        "数値の既定値は推奨案の仮置きで、未確定です。変更はすぐに保存されます。",
+                        "数値の既定値は推奨案の仮置きで、未確定です。「このウィンドウのみ」の項目は保存されず、新しいウィンドウは既定値で開きます。「全体設定」は保存され、すべてのウィンドウとCoreに効きます。",
                     );
                     ui.separator();
-                    ui.heading("表示");
+                    ui.heading("表示（このウィンドウのみ）");
                     let mut font = self.settings.font_size();
                     if ui
                         .add(
@@ -2662,7 +2834,7 @@ impl App {
                         "右クリックで貼り付け（選択中はコピー）",
                     );
                     ui.separator();
-                    ui.heading("記録・ログ");
+                    ui.heading("記録・ログ（全体設定）");
                     ui.checkbox(
                         &mut self.history_filter.paused,
                         "記録を停止する（履歴・観測を記録しない）",
@@ -2741,7 +2913,7 @@ impl App {
                         }
                     });
                     ui.separator();
-                    ui.heading("Core・タブ");
+                    ui.heading("Core・タブ（全体設定）");
                     ui.checkbox(
                         &mut self.settings.core_resident,
                         "Coreを常時常駐させる（既定オフ: 必要時起動、無セッションで終了）",
@@ -2763,7 +2935,7 @@ impl App {
                         ui.add(egui::DragValue::new(&mut self.settings.max_sessions_per_tab).range(1..=10_000));
                     });
                     ui.separator();
-                    ui.heading("操作権・中断");
+                    ui.heading("操作権（全体設定）・中断確認（このウィンドウのみ）");
                     ui.horizontal(|ui| {
                         ui.label("操作権リースTTL 秒（仮置き 120）:");
                         ui.add(egui::DragValue::new(&mut self.settings.lease_ttl_secs).range(5..=86_400));
@@ -2773,7 +2945,7 @@ impl App {
                         "中断前に確認ダイアログを出す（仮置き）",
                     );
                     ui.separator();
-                    ui.heading("配置");
+                    ui.heading("配置（全体設定）");
                     ui.horizontal(|ui| {
                         ui.label("exe配置先（仮置き）:");
                         ui.add(
@@ -3133,6 +3305,7 @@ impl eframe::App for App {
         }
 
         self.menu_bar(ui);
+        self.status_bar(ui);
         self.search_bar(ui);
 
         // Project selector + shared human/Codex tab bar, after
@@ -3142,6 +3315,7 @@ impl eframe::App for App {
         let mut add_tab = false;
         let mut handover = false;
         ui.horizontal(|ui| {
+            ui.add_space(8.0);
             let current = self.projects[self.active_project].name.clone();
             egui::ComboBox::from_id_salt("project_selector")
                 .selected_text(current)
@@ -3218,18 +3392,48 @@ impl eframe::App for App {
         ui.separator();
         self.codex_control_bar(ui);
 
-        // Reserve the status bar at the bottom (mockup).
-        let status_height = 24.0;
-        let mut avail = ui.available_size();
-        avail.y = (avail.y - status_height).max(0.0);
+        // The status bar is a bottom panel shown above, so the
+        // terminal area is exactly the remaining space and
+        // follows window resizes in both axes.
+        let avail = ui.available_size();
         let font_size = self.settings.font_size();
-        let cell_w = widget::cell_width_size(ui, font_size);
-        let cell_h = widget::cell_height_for(font_size);
+        let mut cell_w = widget::cell_width_size(ui, font_size);
+        let mut cell_h = widget::cell_height_for(font_size);
+        let mut font_size = font_size;
         let size = widget::cells_for_size_height(avail, cell_w, cell_h);
         if self.selftest.is_none() {
-            for project in &mut self.projects {
-                for tab in &mut project.tabs {
-                    tab.resize(size);
+            // Multi-GUI size authority: only the focused window
+            // resizes its active tab (and thereby the Core
+            // ConPTY/VT grid). Unfocused windows adopt the
+            // broadcast size and render that grid scaled to fit,
+            // instead of every window resizing every tab to its
+            // own size and desynchronising cursor/wrap positions
+            // from the program's grid.
+            let focused = ctx.input(|input| input.viewport().focused).unwrap_or(true);
+            if focused {
+                let project_index = self.active_project;
+                let tab_index = self.projects[project_index].active_tab;
+                if let Some(tab) = self.projects[project_index].tabs.get_mut(tab_index) {
+                    if tab.size() != size {
+                        tab.resize(size);
+                    }
+                }
+            }
+            // Scale cell metrics down when the authoritative grid
+            // is larger than this window, so the whole grid (and
+            // its cursor) stays visible and correctly placed.
+            if let Some(tab) = self.projects[self.active_project]
+                .tabs
+                .get(self.projects[self.active_project].active_tab)
+            {
+                let grid = tab.size();
+                let scale_x = avail.x / (grid.columns.max(1) as f32 * cell_w);
+                let scale_y = avail.y / (grid.rows.max(1) as f32 * cell_h);
+                let scale = scale_x.min(scale_y).min(1.0);
+                if scale < 1.0 {
+                    cell_w *= scale;
+                    cell_h *= scale;
+                    font_size *= scale;
                 }
             }
         }
@@ -3252,41 +3456,6 @@ impl eframe::App for App {
             );
         }
 
-        // Status bar: Core state, tab counts, history/settings.
-        ui.separator();
-        ui.horizontal(|ui| {
-            let color = if self.core_connected {
-                egui::Color32::from_rgb(0x3f, 0xd6, 0x8f)
-            } else {
-                egui::Color32::GRAY
-            };
-            ui.colored_label(color, "●");
-            ui.label(self.core_status.clone());
-            let human = self
-                .projects
-                .iter()
-                .flat_map(|project| project.tabs.iter())
-                .filter(|tab| tab.kind == TabKind::Human)
-                .count();
-            let codex_running = self
-                .projects
-                .iter()
-                .flat_map(|project| project.tabs.iter())
-                .filter(|tab| tab.kind == TabKind::Codex && tab.running())
-                .count();
-            ui.label(format!("人間 {human} / Codex実行中 {codex_running}"));
-            if let Some(notice) = &self.notice {
-                ui.label(notice.clone());
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("設定").clicked() {
-                    self.open_settings();
-                }
-                if ui.button("履歴").clicked() {
-                    self.open_history();
-                }
-            });
-        });
         self.dialogs(&ctx);
         self.settings_window(&ctx);
         self.persist_selection_if_changed();

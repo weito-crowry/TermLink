@@ -55,11 +55,10 @@ impl ViewSession {
     ) {
         self.term = Term::new(Config::default(), &self.size, VoidListener);
         self.processor = Processor::new();
-        let mut text = String::new();
-        for line in lines {
-            text.push_str(line);
-            text.push_str("\r\n");
-        }
+        // Join without a trailing newline: a final CRLF scrolls
+        // the restored screen up one row, leaving the content
+        // one row above where the cursor is placed below.
+        let text = lines.join("\r\n");
         self.processor.advance(&mut self.term, text.as_bytes());
         // Place the cursor where the snapshot had it (screen
         // coordinates, 1-based for CSI).
@@ -219,6 +218,13 @@ impl ViewSession {
         grid_lines(&self.term, self.size)
     }
 
+    /// Current cursor position as (line, column), screen
+    /// coordinates. Used by tests and diagnostics.
+    pub fn cursor_point(&self) -> (i32, usize) {
+        let point = self.term.grid().cursor.point;
+        (point.line.0, point.column.0)
+    }
+
     pub fn grid_text(&self) -> String {
         self.grid_lines().join("\n")
     }
@@ -244,6 +250,24 @@ mod tests {
         assert!(view.has_gap());
         assert_eq!(view.last_seq(), 3);
         assert!(view.grid_text().contains("three"));
+    }
+
+    #[test]
+    fn restore_places_cursor_on_prompt_line() {
+        // History lines plus a full screen whose last line is
+        // the prompt: content and cursor must agree after
+        // restore (regression: trailing CRLF shifted content).
+        let mut view = view(); // 40x10
+        let mut lines: Vec<String> = (0..5).map(|i| format!("history-{i}")).collect();
+        for i in 0..9 {
+            lines.push(format!("screen-{i}"));
+        }
+        lines.push("PS C:\\> input".to_string());
+        view.restore(&lines, 5, Vec::new(), 9, 12);
+        assert_eq!(view.cursor_point(), (9, 12));
+        let grid = view.grid_lines();
+        assert_eq!(grid[9].trim_end(), "PS C:\\> input", "{grid:?}");
+        assert_eq!(grid[0].trim_end(), "screen-0", "{grid:?}");
     }
 
     #[test]

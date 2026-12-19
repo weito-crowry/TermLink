@@ -32,11 +32,15 @@ pub const DEFAULT_EXE_INSTALL_DIR: &str = "%LOCALAPPDATA%\\TermLink\\bin";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
     /// Terminal font size in tenths of a point (140 = 14.0).
+    /// Window-local: never persisted, new windows start from
+    /// the default (2026-12-19 specification change).
     pub font_size_tenths: i64,
-    /// `dark` or `light`.
+    /// `dark` or `light`. Window-local, not persisted.
     pub theme: String,
-    /// Right click pastes, or copies when text is selected
-    /// (M3 proposal, final specification undecided).
+    /// Right click pastes, or copies when text is selected.
+    /// Default off since the 2026-12-19 real-device feedback:
+    /// silently replacing the clipboard was unwanted. Users can
+    /// enable it in settings. Window-local, not persisted.
     pub right_click_paste: bool,
     /// Maximum history entries kept (provisional: 20,000).
     pub history_limit: i64,
@@ -66,15 +70,16 @@ pub struct AppSettings {
     /// Human input lease TTL in seconds (provisional: 120).
     pub lease_ttl_secs: i64,
     /// Ask for confirmation before interrupting a Codex session
-    /// (provisional default: on).
+    /// (provisional default: on). Window-local, not persisted.
     pub interrupt_confirm: bool,
     /// Preferred executable install directory (provisional).
     pub exe_install_dir: String,
-    /// Last selected project id, restored on startup.
+    /// Selected project id in this window. Window-local:
+    /// windows never overwrite each other's selection.
     pub active_project_id: String,
-    /// Last selected tab id within the active project.
+    /// Selected tab id in this window. Window-local.
     pub active_tab_id: String,
-    /// Hidden Codex tab ids, persisted across restarts.
+    /// Hidden Codex tab ids in this window. Window-local.
     pub hidden_tab_ids: Vec<String>,
 }
 
@@ -83,7 +88,7 @@ impl Default for AppSettings {
         AppSettings {
             font_size_tenths: 140,
             theme: "dark".into(),
-            right_click_paste: true,
+            right_click_paste: false,
             history_limit: 20_000,
             output_body_enabled: false,
             output_body_per_run_bytes: 1024 * 1024,
@@ -172,10 +177,13 @@ impl AppSettings {
     pub fn to_line(&self) -> String {
         encode_object(&[
             ("kind", JsonValue::Str("settings".into())),
-            ("version", JsonValue::Int(1)),
-            ("font_size_tenths", JsonValue::Int(self.font_size_tenths)),
-            ("theme", JsonValue::Str(self.theme.clone())),
-            ("right_click_paste", JsonValue::Bool(self.right_click_paste)),
+            ("version", JsonValue::Int(2)),
+            // Window-local fields are not persisted; defaults
+            // are written so the file format stays stable and
+            // older readers see sane values.
+            ("font_size_tenths", JsonValue::Int(140)),
+            ("theme", JsonValue::Str("dark".into())),
+            ("right_click_paste", JsonValue::Bool(false)),
             ("history_limit", JsonValue::Int(self.history_limit)),
             (
                 "output_body_enabled",
@@ -202,20 +210,14 @@ impl AppSettings {
                 JsonValue::Int(self.max_sessions_per_tab),
             ),
             ("lease_ttl_secs", JsonValue::Int(self.lease_ttl_secs)),
-            ("interrupt_confirm", JsonValue::Bool(self.interrupt_confirm)),
+            ("interrupt_confirm", JsonValue::Bool(true)),
             (
                 "exe_install_dir",
                 JsonValue::Str(self.exe_install_dir.clone()),
             ),
-            (
-                "active_project_id",
-                JsonValue::Str(self.active_project_id.clone()),
-            ),
-            ("active_tab_id", JsonValue::Str(self.active_tab_id.clone())),
-            (
-                "hidden_tab_ids",
-                JsonValue::Str(self.hidden_tab_ids.join("\n")),
-            ),
+            ("active_project_id", JsonValue::Str(String::new())),
+            ("active_tab_id", JsonValue::Str(String::new())),
+            ("hidden_tab_ids", JsonValue::Str(String::new())),
         ])
     }
 
@@ -247,21 +249,17 @@ impl AppSettings {
                 .map(str::to_string)
                 .unwrap_or_else(|| fallback.to_string())
         };
-        let hidden = object
-            .get("hidden_tab_ids")
-            .and_then(|value| value.as_str())
-            .map(|joined| {
-                joined
-                    .lines()
-                    .map(|item| item.trim().to_string())
-                    .filter(|item| !item.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Window-local fields (font, theme, right-click,
+        // interrupt confirmation, selection, hidden tabs) are
+        // not read from the file: every new window starts from
+        // the defaults and windows never affect each other
+        // through settings (2026-12-19 specification change).
+        // The file is the global (Core/log) settings store.
+        let _ = int("version", 1);
         Ok(AppSettings {
-            font_size_tenths: int("font_size_tenths", defaults.font_size_tenths),
-            theme: text("theme", &defaults.theme),
-            right_click_paste: boolean("right_click_paste", defaults.right_click_paste),
+            font_size_tenths: defaults.font_size_tenths,
+            theme: defaults.theme.clone(),
+            right_click_paste: defaults.right_click_paste,
             history_limit: int("history_limit", defaults.history_limit),
             output_body_enabled: boolean("output_body_enabled", defaults.output_body_enabled),
             output_body_per_run_bytes: int(
@@ -282,14 +280,58 @@ impl AppSettings {
             max_finished_tabs: int("max_finished_tabs", defaults.max_finished_tabs),
             max_sessions_per_tab: int("max_sessions_per_tab", defaults.max_sessions_per_tab),
             lease_ttl_secs: int("lease_ttl_secs", defaults.lease_ttl_secs),
-            interrupt_confirm: boolean("interrupt_confirm", defaults.interrupt_confirm),
+            interrupt_confirm: defaults.interrupt_confirm,
             exe_install_dir: text("exe_install_dir", &defaults.exe_install_dir),
-            active_project_id: text("active_project_id", ""),
-            active_tab_id: text("active_tab_id", ""),
-            hidden_tab_ids: hidden,
+            active_project_id: String::new(),
+            active_tab_id: String::new(),
+            hidden_tab_ids: Vec::new(),
         }
         .sanitized())
     }
+}
+
+/// Merge a local settings change into the on-disk settings for
+/// multi-GUI use: only fields that changed relative to
+/// `baseline` (what this GUI last loaded or saved) are taken
+/// from `local`; everything else keeps the disk value, so one
+/// window cannot overwrite another window's newer change with
+/// its stale copy. Hidden tab ids merge as a set difference
+/// (additions and removals relative to baseline both apply).
+pub fn merge_settings(
+    baseline: &AppSettings,
+    local: &AppSettings,
+    disk: &AppSettings,
+) -> AppSettings {
+    let mut merged = disk.clone();
+    macro_rules! take {
+        ($field:ident) => {
+            if local.$field != baseline.$field {
+                merged.$field = local.$field.clone();
+            }
+        };
+    }
+    // Window-local fields are never merged or persisted.
+    take!(history_limit);
+    take!(output_body_enabled);
+    take!(output_body_per_run_bytes);
+    take!(output_body_total_bytes);
+    take!(retention_days);
+    take!(core_resident);
+    take!(keep_finished_codex_tabs);
+    take!(short_lived_ms);
+    take!(max_finished_tabs);
+    take!(max_sessions_per_tab);
+    take!(lease_ttl_secs);
+    take!(exe_install_dir);
+    // Selection and hidden tabs stay window-local.
+    merged.active_project_id = local.active_project_id.clone();
+    merged.active_tab_id = local.active_tab_id.clone();
+    merged.hidden_tab_ids = local.hidden_tab_ids.clone();
+    merged.font_size_tenths = local.font_size_tenths;
+    merged.theme = local.theme.clone();
+    merged.right_click_paste = local.right_click_paste;
+    merged.interrupt_confirm = local.interrupt_confirm;
+    merged.sanitized()
 }
 
 /// Settings path inside a data directory.
@@ -376,7 +418,7 @@ mod tests {
         assert_eq!(settings.output_body_per_run_bytes, 1024 * 1024);
         assert_eq!(settings.output_body_total_bytes, 256 * 1024 * 1024);
         assert_eq!(settings.retention_days, 30);
-        assert!(settings.right_click_paste);
+        assert!(!settings.right_click_paste);
         assert!(!settings.core_resident);
         assert_eq!(settings.short_lived_ms, 5_000);
         assert_eq!(settings.max_finished_tabs, 20);
@@ -391,11 +433,11 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_preserves_every_field() {
+    fn round_trip_preserves_global_fields_and_resets_window_fields() {
         let settings = AppSettings {
             font_size_tenths: 165,
             theme: "light".into(),
-            right_click_paste: false,
+            right_click_paste: true,
             history_limit: 500,
             output_body_enabled: true,
             output_body_per_run_bytes: 2048,
@@ -414,7 +456,18 @@ mod tests {
             hidden_tab_ids: vec!["tab-x".into(), "tab-y".into()],
         };
         let parsed = AppSettings::from_line(&settings.to_line()).unwrap();
-        assert_eq!(parsed, settings);
+        // Global fields round-trip; window-local fields come
+        // back as defaults (new window starts from defaults).
+        assert_eq!(parsed.history_limit, 500);
+        assert_eq!(parsed.lease_ttl_secs, 60);
+        assert_eq!(parsed.exe_install_dir, settings.exe_install_dir);
+        assert_eq!(parsed.font_size_tenths, 140);
+        assert_eq!(parsed.theme, "dark");
+        assert!(!parsed.right_click_paste);
+        assert!(parsed.interrupt_confirm);
+        assert!(parsed.active_project_id.is_empty());
+        assert!(parsed.active_tab_id.is_empty());
+        assert!(parsed.hidden_tab_ids.is_empty());
         assert_eq!(parsed.effective_max_finished_tabs(), 0);
         assert_eq!(
             parsed.log_policy().output_body,
@@ -426,12 +479,56 @@ mod tests {
     }
 
     #[test]
+    fn window_fields_in_file_are_ignored() {
+        // Even a file that contains window-local values (older
+        // versions persisted them) loads with defaults, so a
+        // new window is never affected by another window.
+        let parsed = AppSettings::from_line(
+            "{\"kind\":\"settings\",\"version\":1,\"right_click_paste\":true,\"theme\":\"light\",\"font_size_tenths\":200,\"active_tab_id\":\"tab-9\"}",
+        )
+        .unwrap();
+        assert!(!parsed.right_click_paste);
+        assert_eq!(parsed.theme, "dark");
+        assert_eq!(parsed.font_size_tenths, 140);
+        assert!(parsed.active_tab_id.is_empty());
+    }
+
+    #[test]
+    fn merge_keeps_other_window_global_changes_only() {
+        let baseline = AppSettings::default();
+        // This window changed a global value and its own
+        // window-local display/selection.
+        let mut local = baseline.clone();
+        local.history_limit = 500;
+        local.font_size_tenths = 180;
+        local.theme = "light".into();
+        local.hidden_tab_ids = vec!["tab-a".into()];
+        local.active_tab_id = "tab-a".into();
+        // Another window changed a different global value and
+        // saved first; its window-local values must not leak.
+        let mut disk = baseline.clone();
+        disk.lease_ttl_secs = 60;
+        disk.theme = "dark".into();
+        disk.hidden_tab_ids = vec!["tab-b".into()];
+        disk.active_tab_id = "tab-b".into();
+        let merged = merge_settings(&baseline, &local, &disk);
+        assert_eq!(merged.history_limit, 500);
+        assert_eq!(merged.lease_ttl_secs, 60);
+        // Window-local state is this window's, untouched.
+        assert_eq!(merged.font_size_tenths, 180);
+        assert_eq!(merged.theme, "light");
+        assert_eq!(merged.active_tab_id, "tab-a");
+        assert_eq!(merged.hidden_tab_ids, vec!["tab-a".to_string()]);
+    }
+
+    #[test]
     fn missing_fields_fall_back_and_values_clamp() {
         let parsed = AppSettings::from_line(
             "{\"kind\":\"settings\",\"font_size_tenths\":9999,\"lease_ttl_secs\":1,\"theme\":\"neon\"}",
         )
         .unwrap();
-        assert_eq!(parsed.font_size_tenths, 320);
+        // Window-local font is ignored on load (default 140).
+        assert_eq!(parsed.font_size_tenths, 140);
         assert_eq!(parsed.lease_ttl_secs, 5);
         assert_eq!(parsed.theme, "dark");
         assert_eq!(parsed.history_limit, 20_000);

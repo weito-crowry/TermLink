@@ -1580,11 +1580,29 @@ fn resize(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String>
     let session_id = field_str(frame, "session_id").to_string();
     let size = size_from(frame);
     let live = live_session(state, &session_id)?;
-    let mut live = live.lock().unwrap();
-    live.vt.resize(size);
-    if let Some(human) = &mut live.human {
-        human.session.resize(size);
+    {
+        let mut live = live.lock().unwrap();
+        live.vt.resize(size);
+        if let Some(human) = &mut live.human {
+            human.session.resize(size);
+        }
     }
+    // Multi-GUI: the resizing (focused) window's grid is
+    // authoritative for the session. Broadcast it so other
+    // windows adopt the same grid instead of fighting over the
+    // ConPTY size and rendering cursor/wrap positions from a
+    // different grid than the program is using.
+    let mut state = state.lock().unwrap();
+    state.broadcast(
+        &session_id,
+        vec![
+            ("type".into(), str_value("event")),
+            ("event".into(), str_value("session_resize")),
+            ("session_id".into(), str_value(session_id.clone())),
+            ("cols".into(), int_value(size.columns as i64)),
+            ("rows".into(), int_value(size.rows as i64)),
+        ],
+    );
     Ok(Vec::new())
 }
 
