@@ -11,6 +11,17 @@
 //! recorded against the exact hook definition, so a moving path or a
 //! changing definition forces re-trust. Unimplemented roles fail
 //! loudly instead of pretending to succeed.
+//!
+//! The executable uses the Windows (GUI) subsystem so launching
+//! it from Explorer opens only the GUI, with no console window
+//! alongside. CLI roles attach to the parent console at startup
+//! (see `termlink_host::console`) so terminal launches still get
+//! working stdin/stdout/stderr; pipe-based hook/proxy launches
+//! are unaffected.
+
+// GUI subsystem: no console window on Explorer launch. CLI
+// roles re-attach to the parent console in `main`.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod cli;
 mod core_gui;
@@ -57,7 +68,14 @@ fn print_help() {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    match parse_role(&args) {
+    let role = parse_role(&args);
+    if !matches!(role, Ok(Role::Gui)) {
+        // GUI-subsystem executable: CLI roles need the parent
+        // console attached before any stdio use. Pipe/null
+        // stdio (hook, proxy, Core) is left untouched.
+        termlink_host::console::attach_parent_console_for_cli();
+    }
+    match role {
         Ok(Role::Help) => {
             print_help();
             ExitCode::SUCCESS

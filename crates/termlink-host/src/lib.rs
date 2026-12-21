@@ -15,6 +15,7 @@
 //! sandbox-side Proxy never starts Core itself.
 
 pub mod client;
+pub mod console;
 pub mod job;
 pub mod ledger;
 pub mod pipe;

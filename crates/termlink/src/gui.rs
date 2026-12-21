@@ -204,6 +204,33 @@ fn project_display_name(project_id: &str, stored_name: &str) -> String {
     }
 }
 
+/// Popup id for the project selector's right-click menu.
+/// This must differ from the ComboBox list popup id: egui
+/// derives both the ComboBox popup id and the default
+/// `Response::context_menu` popup id as
+/// `response.id.with("popup")`, so attaching a plain context
+/// menu to the selector response makes the two popups share
+/// one open state. A left click then opens the list and the
+/// context menu immediately closes it again (the list never
+/// appears), and a right click opens both at once. Giving
+/// the context menu its own id keeps left click = project
+/// list, right click = rename menu.
+fn project_selector_context_menu_id(response: &egui::Response) -> egui::Id {
+    response.id.with("project_context_menu")
+}
+
+/// Right-click menu for the project selector (see
+/// [`project_selector_context_menu_id`] for why the popup id
+/// is explicit).
+fn project_selector_context_menu(
+    response: &egui::Response,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Popup::context_menu(response)
+        .id(project_selector_context_menu_id(response))
+        .show(add_contents);
+}
+
 /// Stored form of a project's current display name.
 fn stored_project_name(project: &Project) -> String {
     if project.name == project.project_id {
@@ -4420,7 +4447,11 @@ impl eframe::App for App {
                     });
                 // Same gesture as tab rename: right-click the
                 // project selector to rename the active project.
-                selector.response.context_menu(|ui| {
+                // Not a plain `context_menu`: its default popup
+                // id collides with the ComboBox list popup id
+                // and breaks left-click opening (see
+                // `project_selector_context_menu_id`).
+                project_selector_context_menu(&selector.response, |ui| {
                     if ui.button("プロジェクト名を変更").clicked() {
                         rename_project = true;
                         ui.close();
@@ -5302,5 +5333,91 @@ mod tests {
         };
         assert!(!both.search_only());
         assert!(both.blocks_terminal_mouse());
+    }
+
+    #[test]
+    fn project_selector_left_click_list_right_click_menu() {
+        // Regression (2026-12-21): the selector's right-click
+        // rename menu used the default context-menu popup id,
+        // which is the same id egui gives the ComboBox list
+        // popup (`response.id.with("popup")`). Left click
+        // opened the list and the context menu closed it in
+        // the same frame; right click opened both at once.
+        // Drive the real widgets headlessly and check that
+        // left click opens only the list and right click
+        // opens only the menu.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let selector_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let list_popup_id = std::cell::Cell::new(egui::Id::NULL);
+        let menu_popup_id = std::cell::Cell::new(egui::Id::NULL);
+        let mut time = 0.0_f64;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let selector = egui::ComboBox::from_id_salt("project_selector")
+                    .selected_text("TermLink")
+                    .show_ui(ui, |ui| {
+                        let _ = ui.selectable_label(true, "TermLink");
+                        let _ = ui.button("プロジェクト名を変更");
+                    });
+                selector_rect.set(selector.response.rect);
+                list_popup_id.set(selector.response.id.with("popup"));
+                menu_popup_id.set(project_selector_context_menu_id(&selector.response));
+                project_selector_context_menu(&selector.response, |ui| {
+                    let _ = ui.button("プロジェクト名を変更");
+                });
+            });
+            output.drop_without_applying_deltas();
+        };
+        let click = |frame: &mut dyn FnMut(Vec<egui::Event>),
+                     pos: egui::Pos2,
+                     button: egui::PointerButton| {
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            frame(vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }]);
+            frame(vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }]);
+        };
+
+        frame(Vec::new());
+        assert_ne!(list_popup_id.get(), menu_popup_id.get());
+        let center = selector_rect.get().center();
+        assert!(selector_rect.get().contains(center));
+
+        // Left click: only the project list opens.
+        click(&mut frame, center, egui::PointerButton::Primary);
+        assert!(egui::Popup::is_id_open(&ctx, list_popup_id.get()));
+        assert!(!egui::Popup::is_id_open(&ctx, menu_popup_id.get()));
+
+        // Right click: only the rename menu opens.
+        click(&mut frame, center, egui::PointerButton::Secondary);
+        assert!(!egui::Popup::is_id_open(&ctx, list_popup_id.get()));
+        assert!(egui::Popup::is_id_open(&ctx, menu_popup_id.get()));
+
+        // Left click again: back to only the list. Click the
+        // left edge: the rename menu opened at the pointer
+        // covers the selector centre.
+        let left_edge = egui::pos2(selector_rect.get().left() + 4.0, center.y);
+        click(&mut frame, left_edge, egui::PointerButton::Primary);
+        assert!(egui::Popup::is_id_open(&ctx, list_popup_id.get()));
+        assert!(!egui::Popup::is_id_open(&ctx, menu_popup_id.get()));
     }
 }
