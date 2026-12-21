@@ -622,6 +622,46 @@ impl UiInputBlock {
     }
 }
 
+/// What a clipboard event means for the terminal. Pure data
+/// so the routing decision is unit-testable. egui-winit maps
+/// Ctrl+C / Ctrl+Insert to `Event::Copy`, Ctrl+X /
+/// Shift+Delete to `Event::Cut`, and the dedicated
+/// Copy/Cut keys to the same events with no modifiers; the
+/// event itself carries no key, so modifiers decide.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClipboardKeyAction {
+    /// Ctrl+C (or Ctrl+Insert, indistinguishable here):
+    /// interrupt, never copy. Copy is Ctrl+Shift+C.
+    CtrlC,
+    /// Ctrl+X: the CAN control character.
+    CtrlX,
+    /// Shift+Delete: keep the Delete key encoding.
+    ShiftDelete,
+    /// Dedicated Copy key: copy the selection.
+    CopySelection,
+    Ignore,
+}
+
+fn clipboard_key_action(is_copy: bool, modifiers: egui::Modifiers) -> ClipboardKeyAction {
+    let plain_ctrl = modifiers.ctrl && !modifiers.shift && !modifiers.alt;
+    let no_modifiers = !modifiers.ctrl && !modifiers.shift && !modifiers.alt;
+    if is_copy {
+        if plain_ctrl {
+            ClipboardKeyAction::CtrlC
+        } else if no_modifiers {
+            ClipboardKeyAction::CopySelection
+        } else {
+            ClipboardKeyAction::Ignore
+        }
+    } else if plain_ctrl {
+        ClipboardKeyAction::CtrlX
+    } else if modifiers.shift && !modifiers.ctrl && !modifiers.alt {
+        ClipboardKeyAction::ShiftDelete
+    } else {
+        ClipboardKeyAction::Ignore
+    }
+}
+
 struct App {
     ctx: egui::Context,
     projects: Vec<Project>,
@@ -2693,8 +2733,25 @@ impl App {
             }
             return;
         }
+        let mut modifiers = ctx.input(|input| input.modifiers);
         for event in events {
             match event {
+                egui::Event::ModifiersChanged(changed) => {
+                    modifiers = changed;
+                }
+                // egui-winit translates Ctrl+C / Ctrl+X into
+                // clipboard events and never emits the Key event,
+                // so without this arm Ctrl+C silently did
+                // nothing in the terminal (2026-12-21 feedback).
+                // Dialogs and other keyboard-owning surfaces
+                // returned above, so their TextEdit copy/cut
+                // still works through the same events.
+                egui::Event::Copy => {
+                    self.handle_clipboard_key(ctx, true, modifiers);
+                }
+                egui::Event::Cut => {
+                    self.handle_clipboard_key(ctx, false, modifiers);
+                }
                 egui::Event::Text(text) => {
                     if self.active_tab_is_codex() && !self.active_tab_human_lease() {
                         self.notice = Some("Codexタブへの入力は操作権の取得が必要です".into());
@@ -2744,6 +2801,84 @@ impl App {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Clipboard events reaching the terminal (no dialog or
+    /// other keyboard-owning surface open): Ctrl+C is SIGINT
+    /// and Ctrl+X is the control character, as in other
+    /// terminals; copy/paste stay on Ctrl+Shift+C/V. The
+    /// dedicated Copy key still copies the selection, and
+    /// Shift+Delete keeps its key encoding.
+    fn handle_clipboard_key(
+        &mut self,
+        ctx: &egui::Context,
+        is_copy: bool,
+        modifiers: egui::Modifiers,
+    ) {
+        match clipboard_key_action(is_copy, modifiers) {
+            ClipboardKeyAction::CtrlC => self.send_ctrl_c(),
+            ClipboardKeyAction::CtrlX => {
+                if self.active_tab_is_codex() && !self.active_tab_human_lease() {
+                    self.notice = Some("Codexタブへの入力は操作権の取得が必要です".into());
+                    return;
+                }
+                if let Some(session) = self.active_tab_mut() {
+                    session.scroll_bottom();
+                    session.clear_selection();
+                    session.write_str("\x18");
+                }
+            }
+            ClipboardKeyAction::ShiftDelete => {
+                if let Some(session) = self.active_tab_mut() {
+                    if let Some(sequence) = encode_key(egui::Key::Delete, modifiers, false) {
+                        session.scroll_bottom();
+                        session.clear_selection();
+                        session.write_str(&sequence);
+                    }
+                }
+            }
+            ClipboardKeyAction::CopySelection => {
+                self.copy_selection(ctx);
+            }
+            ClipboardKeyAction::Ignore => {}
+        }
+    }
+
+    /// Ctrl+C in the active tab. Human tabs and Codex tabs
+    /// under a human lease receive the ETX byte, which ConPTY
+    /// turns into CTRL_C_EVENT for the foreground program
+    /// (verified on hardware 2026-12-21: Start-Sleep, ping -t
+    /// and a Python loop all interrupt). A running Codex tab
+    /// without the lease takes the same interrupt path as the
+    /// interrupt button, which is lease-independent and
+    /// honours the confirmation setting.
+    fn send_ctrl_c(&mut self) {
+        if self.active_tab_is_codex() && !self.active_tab_human_lease() {
+            let target = self
+                .projects
+                .get(self.active_project)
+                .and_then(|project| project.tabs.get(project.active_tab))
+                .filter(|tab| tab.running())
+                .and_then(|tab| tab.session_id.clone());
+            match target {
+                Some(session_id) => {
+                    if self.settings.interrupt_confirm {
+                        self.pending_interrupt = Some(session_id);
+                    } else if let Some(core) = &self.core {
+                        let _ = core.commands.send(CoreCommand::Interrupt { session_id });
+                    }
+                }
+                None => {
+                    self.notice = Some("Codexタブへの入力は操作権の取得が必要です".into());
+                }
+            }
+            return;
+        }
+        if let Some(session) = self.active_tab_mut() {
+            session.scroll_bottom();
+            session.clear_selection();
+            session.write_str("\x03");
         }
     }
 
@@ -4949,6 +5084,48 @@ mod tests {
         };
         assert_eq!(stored_project_name(&defaulted), "");
         assert_eq!(defaulted.project_id, "proj-a");
+    }
+
+    #[test]
+    fn ctrl_c_clipboard_event_is_sigint_not_copy() {
+        // Regression: egui-winit turns Ctrl+C into
+        // Event::Copy and never emits the Key event, so
+        // Ctrl+C did nothing in the terminal (2026-12-21).
+        let mods = |ctrl: bool, shift: bool, alt: bool| egui::Modifiers {
+            ctrl,
+            shift,
+            alt,
+            ..Default::default()
+        };
+        assert_eq!(
+            clipboard_key_action(true, mods(true, false, false)),
+            ClipboardKeyAction::CtrlC
+        );
+        assert_eq!(
+            clipboard_key_action(false, mods(true, false, false)),
+            ClipboardKeyAction::CtrlX
+        );
+        // Dedicated Copy key (no modifiers) still copies;
+        // Shift+Delete keeps its key encoding.
+        assert_eq!(
+            clipboard_key_action(true, mods(false, false, false)),
+            ClipboardKeyAction::CopySelection
+        );
+        assert_eq!(
+            clipboard_key_action(false, mods(false, true, false)),
+            ClipboardKeyAction::ShiftDelete
+        );
+        // Ctrl+Shift+C/V never arrive as clipboard events
+        // (they stay Key events for the GUI shortcuts); if
+        // they ever did, they must not become SIGINT.
+        assert_eq!(
+            clipboard_key_action(true, mods(true, true, false)),
+            ClipboardKeyAction::Ignore
+        );
+        assert_eq!(
+            clipboard_key_action(false, mods(true, false, true)),
+            ClipboardKeyAction::Ignore
+        );
     }
 
     #[test]
