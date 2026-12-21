@@ -97,6 +97,19 @@ pub enum CoreEvent {
         tab_id: String,
         title: String,
     },
+    /// A project's display name was changed in some window
+    /// (shared via Core tab state). Empty name means the
+    /// default display (the project id).
+    ProjectRenamed {
+        project_id: String,
+        name: String,
+    },
+    /// Core rejected a project rename; the GUI keeps the
+    /// pending rename and retries after reconnecting.
+    ProjectRenameFailed {
+        project_id: String,
+        error: String,
+    },
     /// An ended human tab was restarted (in some window) with a
     /// new session under the same stable tab id.
     TabRestarted {
@@ -184,6 +197,12 @@ pub enum CoreCommand {
     RenameTab {
         tab_id: String,
         title: String,
+    },
+    RenameProject {
+        project_id: String,
+        /// Stored display name; empty resets to the default.
+        name: String,
+        cwd: String,
     },
     RestartTab {
         tab_id: String,
@@ -644,6 +663,33 @@ fn serve(control: &mut CoreClient, command: CoreCommand, send: &dyn Fn(CoreEvent
                 &[("tab_id", str_value(tab_id)), ("title", str_value(title))],
             )
             .is_ok(),
+        // A rejected rename (e.g. an older Core still running)
+        // must not tear down the connection: report it so the
+        // GUI can keep the rename pending and retry on the next
+        // reconnect instead of looping.
+        CoreCommand::RenameProject {
+            project_id,
+            name,
+            cwd,
+        } => match control.request(
+            "rename_project",
+            &[
+                ("project_id", str_value(project_id.clone())),
+                ("name", str_value(name)),
+                ("cwd", str_value(cwd)),
+            ],
+        ) {
+            Ok(_) => true,
+            // Server-side rejection arrives as ErrorKind::Other;
+            // a dead connection must still trigger reconnect.
+            Err(error) if error.kind() == std::io::ErrorKind::Other => {
+                send(CoreEvent::ProjectRenameFailed {
+                    project_id,
+                    error: error.to_string(),
+                })
+            }
+            Err(_) => false,
+        },
         // The tab_restarted broadcast updates every window,
         // including this one; no direct event is needed here.
         CoreCommand::RestartTab { tab_id, cols, rows } => control
@@ -731,6 +777,10 @@ fn map_event(frame: &termlink_core::json::JsonObject) -> Option<CoreEvent> {
         "tab_renamed" => Some(CoreEvent::TabRenamed {
             tab_id: field_str(frame, "tab_id").to_string(),
             title: field_str(frame, "title").to_string(),
+        }),
+        "project_renamed" => Some(CoreEvent::ProjectRenamed {
+            project_id: field_str(frame, "project_id").to_string(),
+            name: field_str(frame, "name").to_string(),
         }),
         "tab_restarted" => Some(CoreEvent::TabRestarted {
             tab_id: field_str(frame, "tab_id").to_string(),

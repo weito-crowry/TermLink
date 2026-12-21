@@ -173,6 +173,46 @@ fn default_tab_title(kind: TabKind) -> &'static str {
     }
 }
 
+/// Sanitise a rename dialog buffer into the stored form:
+/// trimmed, control characters removed, at most 64 characters
+/// (same limit for tab and project names). Empty, or typing
+/// the default name back, stores empty meaning "default".
+fn sanitized_rename(buffer: &str, default_name: &str) -> String {
+    let name: String = buffer
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(64)
+        .collect();
+    let name = name.trim().to_string();
+    if name == default_name {
+        String::new()
+    } else {
+        name
+    }
+}
+
+/// Display name for a project: the stored custom name, or the
+/// project id itself when no custom name is stored. Renaming
+/// only ever changes this display form; the project id (and
+/// with it tab, history and hook linkage) is untouched.
+fn project_display_name(project_id: &str, stored_name: &str) -> String {
+    if stored_name.is_empty() {
+        project_id.to_string()
+    } else {
+        stored_name.to_string()
+    }
+}
+
+/// Stored form of a project's current display name.
+fn stored_project_name(project: &Project) -> String {
+    if project.name == project.project_id {
+        String::new()
+    } else {
+        project.name.clone()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabKind {
     Human,
@@ -645,6 +685,10 @@ struct App {
     /// label plus every identifier its records may carry.
     history_tab_only: bool,
     history_tab_label: String,
+    /// Project id and tab title behind `history_tab_label`, so
+    /// a project rename can refresh the label in place.
+    history_tab_project_id: String,
+    history_tab_title: String,
     history_tab_ids: Vec<String>,
     /// History re-run waiting for a just-requested human tab
     /// to be created by Core; executed in that new tab.
@@ -660,6 +704,14 @@ struct App {
     hook_message: Option<String>,
     /// Tab rename dialog: (tab identity key, edit buffer).
     rename_tab: Option<(String, String)>,
+    /// Project rename dialog: (project id, edit buffer). The
+    /// id is the identity; only the display name changes.
+    rename_project: Option<(String, String)>,
+    /// Project renames not yet acknowledged by Core:
+    /// (project id, stored name, cwd). Kept across a Core
+    /// disconnect and resent after reconnecting, so a rename
+    /// made while Core is unreachable is not silently lost.
+    pending_project_renames: Vec<(String, String, String)>,
 }
 
 struct PendingCreate {
@@ -719,6 +771,8 @@ impl App {
             history_target: String::new(),
             history_tab_only: false,
             history_tab_label: String::new(),
+            history_tab_project_id: String::new(),
+            history_tab_title: String::new(),
             history_tab_ids: Vec::new(),
             pending_rerun: None,
             data_dir: if is_selftest {
@@ -734,6 +788,8 @@ impl App {
             hook_status: None,
             hook_message: None,
             rename_tab: None,
+            rename_project: None,
+            pending_project_renames: Vec::new(),
         };
         // M7 settings: load (broken files fall back to defaults
         // with a notice), restore hidden tabs, apply the theme,
@@ -1662,6 +1718,23 @@ impl App {
                     }
                 }
             }
+            CoreEvent::ProjectRenamed { project_id, name } => {
+                // Acknowledgement (own rename) or another
+                // window's rename: either way the stored name
+                // is authoritative now.
+                self.pending_project_renames
+                    .retain(|(id, stored, _)| !(id == &project_id && stored == &name));
+                self.apply_project_rename(&project_id, &name);
+            }
+            CoreEvent::ProjectRenameFailed { project_id, error } => {
+                // Keep the rename pending (resent after the
+                // next reconnect) and say so instead of
+                // pretending it was saved.
+                self.notice = Some(format!(
+                    "プロジェクト名を保存できませんでした（再接続時に再送します）: {error}"
+                ));
+                let _ = project_id;
+            }
             CoreEvent::Retention { message } => {
                 self.settings_message = Some(message.clone());
                 self.notice = Some(message);
@@ -1745,9 +1818,11 @@ impl App {
         self.request_human_tab(project_index, cwd, Some(summary), true);
     }
 
-    /// Persist project definitions and hidden Codex tabs via
-    /// Core (single writer). Active selection persistence is
-    /// M7 settings scope; only structure is stored here.
+    /// Persist project definitions via Core (single writer).
+    /// Core merges instead of replacing, so this window's
+    /// possibly stale copy cannot revert another window's
+    /// project rename or drop its projects. Display names are
+    /// written in stored form (empty = default).
     fn sync_tab_state(&self) {
         if !self.tab_state_loaded {
             return;
@@ -1766,7 +1841,7 @@ impl App {
                 ),
                 (
                     "name",
-                    termlink_core::json::JsonValue::Str(project.name.clone()),
+                    termlink_core::json::JsonValue::Str(stored_project_name(project)),
                 ),
                 (
                     "cwd",
@@ -1803,24 +1878,39 @@ impl App {
             match get("kind").as_str() {
                 "project" => {
                     let project_id = get("project_id");
-                    if project_id.is_empty()
-                        || self
-                            .projects
-                            .iter()
-                            .any(|project| project.project_id == project_id)
-                    {
+                    if project_id.is_empty() {
                         continue;
                     }
                     let cwd = get("cwd");
+                    let name = project_display_name(&project_id, &get("name"));
+                    // Projects may already exist in this window
+                    // (the initial project, or ones restored
+                    // from Core sessions, which arrive before
+                    // the tab state): their stored display name
+                    // must still be applied, or a rename would
+                    // not survive a GUI restart.
+                    if let Some(project) = self
+                        .projects
+                        .iter_mut()
+                        .find(|project| project.project_id == project_id)
+                    {
+                        // A rename this window made while Core
+                        // was unreachable wins over the stored
+                        // copy until Core acknowledges it.
+                        if !self
+                            .pending_project_renames
+                            .iter()
+                            .any(|(id, _, _)| id == &project_id)
+                        {
+                            project.name = name;
+                        }
+                        if project.cwd.is_none() && !cwd.is_empty() {
+                            project.cwd = Some(PathBuf::from(cwd));
+                        }
+                        continue;
+                    }
                     self.projects.push(Project {
-                        name: {
-                            let name = get("name");
-                            if name.is_empty() {
-                                project_id.clone()
-                            } else {
-                                name
-                            }
-                        },
+                        name,
                         project_id,
                         cwd: if cwd.is_empty() {
                             None
@@ -1840,6 +1930,38 @@ impl App {
         }
         self.tab_state_loaded = true;
         self.restore_selection();
+        self.flush_pending_project_renames();
+    }
+
+    /// (Re)send project renames Core has not acknowledged yet.
+    /// Called after (re)connecting, once the tab state has been
+    /// applied; the broadcast acknowledgement clears each entry.
+    fn flush_pending_project_renames(&mut self) {
+        if !self.core_connected {
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        for (project_id, name, cwd) in self.pending_project_renames.clone() {
+            let _ = core.commands.send(CoreCommand::RenameProject {
+                project_id,
+                name,
+                cwd,
+            });
+        }
+    }
+
+    /// Apply a project display name (own rename or another
+    /// window's broadcast). Only the display form changes.
+    fn apply_project_rename(&mut self, project_id: &str, stored_name: &str) {
+        let display = project_display_name(project_id, stored_name);
+        for project in &mut self.projects {
+            if project.project_id == project_id {
+                project.name = display.clone();
+            }
+        }
+        if self.history_tab_only && self.history_tab_project_id == project_id {
+            self.history_tab_label = format!("{} / {}", display, self.history_tab_title);
+        }
     }
 
     /// Start renaming the tab at (project_index, tab_index).
@@ -1864,23 +1986,11 @@ impl App {
         let Some((key, buffer)) = self.rename_tab.take() else {
             return;
         };
-        let title: String = buffer
-            .trim()
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .take(64)
-            .collect();
-        let title = title.trim().to_string();
         let Some((project_index, tab_index)) = self.find_tab_position(&key) else {
             return;
         };
         let tab = &mut self.projects[project_index].tabs[tab_index];
-        // Typing the default name back also means "default".
-        tab.title = if title == default_tab_title(tab.kind) {
-            String::new()
-        } else {
-            title.clone()
-        };
+        tab.title = sanitized_rename(&buffer, default_tab_title(tab.kind));
         let tab_id = tab.tab_id.clone();
         let stored = tab.title.clone();
         // Local fallback tabs keep the name in memory only;
@@ -1940,6 +2050,95 @@ impl App {
         }
     }
 
+    /// Start renaming the project at `project_index`. The
+    /// dialog edits the display name only.
+    fn begin_rename_project(&mut self, project_index: usize) {
+        if let Some(project) = self.projects.get(project_index) {
+            self.rename_project = Some((project.project_id.clone(), project.name.clone()));
+        }
+    }
+
+    /// Confirm the project rename dialog. Empty (or the
+    /// default name) resets to the default display. The name
+    /// persists through Core tab state, shared by every window
+    /// and across restarts; identity, root and tab/history/hook
+    /// linkage are unchanged. While Core is unreachable the
+    /// rename stays pending and is resent on reconnect.
+    fn confirm_rename_project(&mut self) {
+        let Some((project_id, buffer)) = self.rename_project.take() else {
+            return;
+        };
+        let stored = sanitized_rename(&buffer, &project_id);
+        let cwd = self
+            .projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+            .and_then(|project| project.cwd.as_ref())
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.apply_project_rename(&project_id, &stored);
+        if self.core.is_none() {
+            // Local-only mode (selftest): memory only, like a
+            // local tab rename.
+            return;
+        }
+        self.pending_project_renames
+            .retain(|(id, _, _)| id != &project_id);
+        self.pending_project_renames.push((project_id, stored, cwd));
+        if self.core_connected {
+            self.flush_pending_project_renames();
+        } else {
+            self.notice = Some("プロジェクト名はCore再接続時に保存されます".into());
+        }
+    }
+
+    fn rename_project_window(&mut self, ctx: &egui::Context) {
+        let Some((project_id, _)) = self.rename_project.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("プロジェクト名を変更")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if let Some((_, buffer)) = &mut self.rename_project {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(buffer)
+                            .hint_text("空欄で既定の名前に戻ります")
+                            .desired_width(240.0),
+                    );
+                    response.request_focus();
+                    if response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        confirm = true;
+                    }
+                }
+                ui.label(format!(
+                    "空欄にすると既定の名前（{project_id}）に戻ります。表示名だけが変わり、プロジェクトの同一性やhook登録は変わりません。"
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("変更").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("キャンセル").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if cancel || !open {
+            self.rename_project = None;
+        } else if confirm {
+            self.confirm_rename_project();
+        }
+    }
+
     fn open_history(&mut self) {
         // Default the re-run target to the tab that is active
         // right now, every time the history opens. Keeping a
@@ -1994,9 +2193,9 @@ impl App {
                 project
                     .tabs
                     .get(project.active_tab)
-                    .map(|tab| (project.name.clone(), tab))
+                    .map(|tab| (project.name.clone(), project.project_id.clone(), tab))
             })
-            .map(|(project_name, tab)| {
+            .map(|(project_name, project_id, tab)| {
                 let mut session_ids = tab.session_ids.clone();
                 if let Some(session_id) = &tab.session_id {
                     if !session_ids.contains(session_id) {
@@ -2005,18 +2204,24 @@ impl App {
                 }
                 (
                     format!("{} / {}", project_name, tab.display_title()),
+                    project_id,
+                    tab.display_title(),
                     Self::history_tab_accepted_ids(&tab.tab_id, &session_ids),
                 )
             });
         match captured {
-            Some((label, ids)) if !ids.is_empty() => {
+            Some((label, project_id, title, ids)) if !ids.is_empty() => {
                 self.history_tab_label = label;
+                self.history_tab_project_id = project_id;
+                self.history_tab_title = title;
                 self.history_tab_ids = ids;
                 true
             }
             _ => {
                 self.history_tab_only = false;
                 self.history_tab_label.clear();
+                self.history_tab_project_id.clear();
+                self.history_tab_title.clear();
                 self.history_tab_ids.clear();
                 false
             }
@@ -2443,7 +2648,7 @@ impl App {
     /// guarded, and only for plain text).
     fn ui_input_block(&self) -> UiInputBlock {
         UiInputBlock {
-            rename: self.rename_tab.is_some(),
+            rename: self.rename_tab.is_some() || self.rename_project.is_some(),
             search: self.search_open,
             history: self.history_open,
             settings: self.settings_open,
@@ -2621,6 +2826,7 @@ impl App {
 enum MenuAction {
     NewTab,
     AddProject,
+    RenameProject,
     CloseTab,
     Quit,
     Copy,
@@ -2646,6 +2852,10 @@ impl App {
         match action {
             MenuAction::NewTab => self.add_tab(),
             MenuAction::AddProject => self.add_project(),
+            MenuAction::RenameProject => {
+                let index = self.active_project;
+                self.begin_rename_project(index);
+            }
             MenuAction::CloseTab => self.close_active_tab(),
             MenuAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             MenuAction::Copy => {
@@ -2709,6 +2919,10 @@ impl App {
                     }
                     if ui.button("プロジェクト追加").clicked() {
                         action = Some(MenuAction::AddProject);
+                        ui.close();
+                    }
+                    if ui.button("プロジェクト名を変更").clicked() {
+                        action = Some(MenuAction::RenameProject);
                         ui.close();
                     }
                     if ui.button("タブを閉じる").clicked() {
@@ -3518,7 +3732,7 @@ impl App {
                         "記録を停止する（履歴・観測を記録しない）",
                     );
                     ui.horizontal(|ui| {
-                        ui.label("除外プロジェクト（カンマ区切り）:");
+                        ui.label("除外プロジェクトID（カンマ区切り）:");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.history_filter_projects)
                                 .desired_width(240.0),
@@ -3708,6 +3922,13 @@ impl App {
         let mut delete: Option<String> = None;
         let mut pin: Option<(String, bool)> = None;
         let targets = self.history_targets();
+        // Records carry the project id (identity); show the
+        // current display name for it.
+        let project_names: HashMap<String, String> = self
+            .projects
+            .iter()
+            .map(|project| (project.project_id.clone(), project.name.clone()))
+            .collect();
         egui::Window::new("履歴")
             .open(&mut open)
             .default_width(720.0)
@@ -3814,7 +4035,10 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.weak(format!(
                                     "{} / {} / 終了コード {}",
-                                    record.project_id,
+                                    project_names
+                                        .get(&record.project_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| record.project_id.clone()),
                                     record.cwd_before,
                                     record
                                         .exit_code
@@ -3854,7 +4078,7 @@ impl App {
                     ui.checkbox(&mut self.history_filter.paused, "記録を一時停止");
                 });
                 ui.horizontal(|ui| {
-                    ui.label("除外プロジェクト（カンマ区切り）:");
+                    ui.label("除外プロジェクトID（カンマ区切り）:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.history_filter_projects)
                             .desired_width(240.0),
@@ -3877,6 +4101,8 @@ impl App {
                 self.capture_history_tab_filter();
             } else {
                 self.history_tab_label.clear();
+                self.history_tab_project_id.clear();
+                self.history_tab_title.clear();
                 self.history_tab_ids.clear();
             }
             refresh = true;
@@ -4023,6 +4249,7 @@ impl eframe::App for App {
         // (M3) stays above it.
         let mut close_tab: Option<usize> = None;
         let mut rename_tab: Option<usize> = None;
+        let mut rename_project = false;
         let mut restart_tab: Option<usize> = None;
         let mut add_tab = false;
         let mut handover = false;
@@ -4035,7 +4262,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 let current = self.projects[self.active_project].name.clone();
-                egui::ComboBox::from_id_salt("project_selector")
+                let selector = egui::ComboBox::from_id_salt("project_selector")
                     .selected_text(current)
                     .show_ui(ui, |ui| {
                         for index in 0..self.projects.len() {
@@ -4048,10 +4275,22 @@ impl eframe::App for App {
                             }
                         }
                         ui.separator();
+                        if ui.button("プロジェクト名を変更").clicked() {
+                            rename_project = true;
+                            ui.close();
+                        }
                         if ui.button("+ Project").clicked() {
                             self.add_project();
                         }
                     });
+                // Same gesture as tab rename: right-click the
+                // project selector to rename the active project.
+                selector.response.context_menu(|ui| {
+                    if ui.button("プロジェクト名を変更").clicked() {
+                        rename_project = true;
+                        ui.close();
+                    }
+                });
                 ui.separator();
                 let project = &mut self.projects[self.active_project];
                 for index in 0..project.tabs.len() {
@@ -4135,6 +4374,10 @@ impl eframe::App for App {
             let project_index = self.active_project;
             self.begin_rename_tab(project_index, index);
         }
+        if rename_project {
+            let project_index = self.active_project;
+            self.begin_rename_project(project_index);
+        }
         if let Some(index) = restart_tab {
             let project_index = self.active_project;
             self.restart_tab_at(project_index, index);
@@ -4213,6 +4456,7 @@ impl eframe::App for App {
         self.dialogs(&ctx);
         self.settings_window(&ctx);
         self.rename_tab_window(&ctx);
+        self.rename_project_window(&ctx);
         self.persist_selection_if_changed();
     }
 }
@@ -4669,6 +4913,42 @@ mod tests {
         let ids = App::history_tab_accepted_ids("codex:proj:t1", &keys(&["c1"]));
         assert_eq!(ids, keys(&["codex:proj:t1", "c1", "human:c1"]));
         assert!(App::history_tab_accepted_ids("", &[]).is_empty());
+    }
+
+    #[test]
+    fn project_rename_is_display_name_only() {
+        // Stored form: empty means the default display (the
+        // project id); clearing or typing the default back
+        // resets, exactly like tab rename.
+        assert_eq!(project_display_name("proj-a", ""), "proj-a");
+        assert_eq!(project_display_name("proj-a", "Alpha"), "Alpha");
+        assert_eq!(sanitized_rename("", "proj-a"), "");
+        assert_eq!(sanitized_rename("  ", "proj-a"), "");
+        assert_eq!(sanitized_rename("proj-a", "proj-a"), "");
+        assert_eq!(sanitized_rename("  Alpha  ", "proj-a"), "Alpha");
+        assert_eq!(sanitized_rename("a\tb\nc", "proj-a"), "abc");
+        let long = "あ".repeat(100);
+        assert_eq!(sanitized_rename(&long, "proj-a").chars().count(), 64);
+        // The stored form round-trips through the display name
+        // without touching identity or root.
+        let project = Project {
+            name: "Alpha".into(),
+            project_id: "proj-a".into(),
+            cwd: Some(PathBuf::from("C:\\work\\a")),
+            tabs: Vec::new(),
+            active_tab: 0,
+        };
+        assert_eq!(stored_project_name(&project), "Alpha");
+        assert_eq!(
+            project_display_name(&project.project_id, &stored_project_name(&project)),
+            "Alpha"
+        );
+        let defaulted = Project {
+            name: "proj-a".into(),
+            ..project
+        };
+        assert_eq!(stored_project_name(&defaulted), "");
+        assert_eq!(defaulted.project_id, "proj-a");
     }
 
     #[test]

@@ -669,6 +669,7 @@ fn dispatch(
         "set_tab_state" => set_tab_state(state, frame),
         "close_session" => close_session(state, frame),
         "rename_tab" => rename_tab(state, frame),
+        "rename_project" => rename_project(state, frame),
         "subscribe" => subscribe(state, frame, event_tx, connection_id),
         "shutdown" => {
             state.lock().unwrap().shutdown = true;
@@ -1053,29 +1054,229 @@ fn tab_state_path(data_dir: &PathBuf) -> PathBuf {
     data_dir.join("core").join("tab-state.jsonl")
 }
 
-fn get_tab_state(state: &SharedState) -> Result<EventFrame, String> {
-    let data_dir = state.lock().unwrap().data_dir.clone();
-    let text = data_dir
+/// One project definition line of the tab state. `name` is the
+/// display name only: empty means the default display (the
+/// project id itself). Identity (`project_id`) and root (`cwd`)
+/// never change when a project is renamed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectState {
+    project_id: String,
+    name: String,
+    cwd: String,
+}
+
+fn parse_project_state(line: &str) -> Option<ProjectState> {
+    let object = termlink_core::json::decode_object(line).ok()?;
+    if field_str(&object, "kind") != "project" {
+        return None;
+    }
+    let project_id = field_str(&object, "project_id").to_string();
+    if project_id.is_empty() {
+        return None;
+    }
+    Some(ProjectState {
+        project_id,
+        name: field_str(&object, "name").to_string(),
+        cwd: field_str(&object, "cwd").to_string(),
+    })
+}
+
+fn project_state_line(project: &ProjectState) -> String {
+    encode_object(&[
+        ("kind", str_value("project")),
+        ("project_id", str_value(project.project_id.clone())),
+        ("name", str_value(project.name.clone())),
+        ("cwd", str_value(project.cwd.clone())),
+    ])
+}
+
+/// Sanitise a display name the same way tab titles are
+/// sanitised: trimmed, control characters removed, at most 64
+/// characters. Typing the default name back (or clearing the
+/// field) stores empty, meaning "default display".
+fn sanitized_display_name(raw: &str, default_name: &str) -> String {
+    let name: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(64)
+        .collect();
+    let name = name.trim().to_string();
+    if name == default_name {
+        String::new()
+    } else {
+        name
+    }
+}
+
+/// Apply a project rename to tab-state text. Only the display
+/// name of the matching project changes; its id, root and every
+/// other line are preserved verbatim. A project Core has not
+/// stored yet is appended with the root the GUI reported.
+fn rename_project_in_tab_state(existing: &str, project_id: &str, name: &str, cwd: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut found = false;
+    for line in existing.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match parse_project_state(line) {
+            Some(project) if project.project_id == project_id => {
+                if found {
+                    // Drop duplicate definitions of the same
+                    // project; the first one is authoritative.
+                    continue;
+                }
+                found = true;
+                lines.push(project_state_line(&ProjectState {
+                    project_id: project.project_id,
+                    name: name.to_string(),
+                    cwd: if project.cwd.is_empty() {
+                        cwd.to_string()
+                    } else {
+                        project.cwd
+                    },
+                }));
+            }
+            _ => lines.push(line.to_string()),
+        }
+    }
+    if !found {
+        lines.push(project_state_line(&ProjectState {
+            project_id: project_id.to_string(),
+            name: name.to_string(),
+            cwd: cwd.to_string(),
+        }));
+    }
+    lines.join("\n")
+}
+
+/// Merge a GUI's project definitions into the stored tab state
+/// instead of replacing it. A window whose copy is stale (it
+/// has not seen another window's rename or new project yet)
+/// must not revert the stored display name or drop the other
+/// project when it syncs its structure. Stored names are
+/// authoritative here; renames go through `rename_project`.
+/// Non-project lines from the GUI are ignored (hidden tabs are
+/// window-local), and stored non-project lines are kept.
+fn merge_tab_state(existing: &str, incoming: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut stored: Vec<ProjectState> = Vec::new();
+    for line in existing.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(project) = parse_project_state(line) {
+            if stored.iter().any(|p| p.project_id == project.project_id) {
+                continue;
+            }
+            stored.push(project);
+        }
+        lines.push(line.to_string());
+    }
+    for line in incoming.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some(project) = parse_project_state(line) else {
+            continue;
+        };
+        match stored
+            .iter()
+            .position(|p| p.project_id == project.project_id)
+        {
+            Some(index) => {
+                // Fill in a missing root only; never overwrite
+                // the stored display name or root.
+                if stored[index].cwd.is_empty() && !project.cwd.is_empty() {
+                    stored[index].cwd = project.cwd;
+                    let merged = project_state_line(&stored[index]);
+                    if let Some(slot) = lines.iter_mut().find(|slot| {
+                        parse_project_state(slot)
+                            .is_some_and(|p| p.project_id == stored[index].project_id)
+                    }) {
+                        *slot = merged;
+                    }
+                }
+            }
+            None => {
+                lines.push(project_state_line(&project));
+                stored.push(project);
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn read_tab_state(data_dir: &Option<PathBuf>) -> String {
+    data_dir
         .as_ref()
         .and_then(|dir| std::fs::read_to_string(tab_state_path(dir)).ok())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn get_tab_state(state: &SharedState) -> Result<EventFrame, String> {
+    // Read under the state lock so a concurrent rename/merge
+    // (which also holds it) cannot be observed half-applied.
+    let state = state.lock().unwrap();
+    let text = read_tab_state(&state.data_dir);
     Ok(vec![("tab_state_jsonl".into(), str_value(text))])
 }
 
 fn set_tab_state(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
-    let data_dir = state.lock().unwrap().data_dir.clone();
-    if let Some(dir) = &data_dir {
-        let text = field_str(frame, "tab_state_jsonl");
-        // Validate every line decodes before replacing the file.
-        for line in text.lines() {
-            if !line.trim().is_empty() && termlink_core::json::decode_object(line).is_err() {
-                return Err("invalid tab state line".into());
-            }
+    let text = field_str(frame, "tab_state_jsonl");
+    // Validate every line decodes before touching the file.
+    for line in text.lines() {
+        if !line.trim().is_empty() && termlink_core::json::decode_object(line).is_err() {
+            return Err("invalid tab state line".into());
         }
-        termlink_core::store::atomic_write(&tab_state_path(dir), text.as_bytes())
+    }
+    // Hold the lock across the read-merge-write so a rename
+    // from another window cannot be lost between read and write.
+    let state = state.lock().unwrap();
+    if let Some(dir) = &state.data_dir {
+        let merged = merge_tab_state(&read_tab_state(&state.data_dir), text);
+        termlink_core::store::atomic_write(&tab_state_path(dir), merged.as_bytes())
             .map_err(|e| e.to_string())?;
     }
     Ok(Vec::new())
+}
+
+/// Rename a project's display name. GUI-only: proxy connections
+/// are denied by `proxy_method_allowed`, so a sandbox-side
+/// proxy can never reach this. Only the display name stored in
+/// the Core tab state changes; `project_id`, the project root
+/// and every tab/history/hook linkage keep the same identity.
+/// An empty name resets to the default display. Other windows
+/// learn via the broadcast event.
+fn rename_project(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let project_id = field_str(frame, "project_id").to_string();
+    if project_id.is_empty() {
+        return Err("project_id is empty".into());
+    }
+    let name = sanitized_display_name(field_str(frame, "name"), &project_id);
+    let cwd = field_str(frame, "cwd").to_string();
+    let mut state = state.lock().unwrap();
+    state.touch();
+    if let Some(dir) = state.data_dir.clone() {
+        let updated =
+            rename_project_in_tab_state(&read_tab_state(&state.data_dir), &project_id, &name, &cwd);
+        termlink_core::store::atomic_write(&tab_state_path(&dir), updated.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    state.broadcast(
+        "*",
+        vec![
+            ("type".into(), str_value("event")),
+            ("event".into(), str_value("project_renamed")),
+            ("project_id".into(), str_value(project_id.clone())),
+            ("name".into(), str_value(name.clone())),
+        ],
+    );
+    Ok(vec![
+        ("project_id".into(), str_value(project_id)),
+        ("name".into(), str_value(name)),
+    ])
 }
 
 fn spawn_human_pump(state: SharedState, session_id: String) {
@@ -1868,4 +2069,97 @@ fn subscribe(
         tx: event_tx.clone(),
     });
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project_line(project_id: &str, name: &str, cwd: &str) -> String {
+        project_state_line(&ProjectState {
+            project_id: project_id.into(),
+            name: name.into(),
+            cwd: cwd.into(),
+        })
+    }
+
+    #[test]
+    fn rename_project_changes_display_name_only() {
+        let existing = [
+            project_line("proj-a", "", "C:\\work\\a"),
+            project_line("proj-b", "Bee", "C:\\work\\b"),
+        ]
+        .join("\n");
+        let updated = rename_project_in_tab_state(&existing, "proj-a", "Alpha", "C:\\elsewhere");
+        let projects: Vec<ProjectState> = updated.lines().filter_map(parse_project_state).collect();
+        assert_eq!(
+            projects,
+            vec![
+                // Identity and root are unchanged by the rename.
+                ProjectState {
+                    project_id: "proj-a".into(),
+                    name: "Alpha".into(),
+                    cwd: "C:\\work\\a".into(),
+                },
+                ProjectState {
+                    project_id: "proj-b".into(),
+                    name: "Bee".into(),
+                    cwd: "C:\\work\\b".into(),
+                },
+            ]
+        );
+        // Clearing the name (stored empty) means default display.
+        let reset = rename_project_in_tab_state(&updated, "proj-a", "", "");
+        let first = parse_project_state(reset.lines().next().unwrap()).unwrap();
+        assert_eq!(first.name, "");
+        assert_eq!(first.project_id, "proj-a");
+        assert_eq!(first.cwd, "C:\\work\\a");
+    }
+
+    #[test]
+    fn rename_project_appends_unknown_project() {
+        let updated = rename_project_in_tab_state("", "proj-new", "New", "C:\\work\\new");
+        assert_eq!(
+            parse_project_state(&updated).unwrap(),
+            ProjectState {
+                project_id: "proj-new".into(),
+                name: "New".into(),
+                cwd: "C:\\work\\new".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn stale_sync_neither_reverts_rename_nor_drops_projects() {
+        // Stored state after a rename in one window plus a
+        // project only that window knows about.
+        let stored = [
+            project_line("proj-a", "Alpha", "C:\\work\\a"),
+            project_line("proj-b", "", "C:\\work\\b"),
+        ]
+        .join("\n");
+        // A stale window syncs its older structure: proj-a under
+        // its default name, no proj-b, plus a project of its own.
+        let incoming = [
+            project_line("proj-a", "", "C:\\work\\a"),
+            project_line("proj-c", "", "C:\\work\\c"),
+        ]
+        .join("\n");
+        let merged = merge_tab_state(&stored, &incoming);
+        let projects: Vec<ProjectState> = merged.lines().filter_map(parse_project_state).collect();
+        assert_eq!(projects.len(), 3);
+        assert_eq!(projects[0].name, "Alpha");
+        assert_eq!(projects[1].project_id, "proj-b");
+        assert_eq!(projects[2].project_id, "proj-c");
+    }
+
+    #[test]
+    fn display_name_sanitising_matches_tab_titles() {
+        assert_eq!(sanitized_display_name("  Alpha  ", "proj-a"), "Alpha");
+        assert_eq!(sanitized_display_name("", "proj-a"), "");
+        assert_eq!(sanitized_display_name("proj-a", "proj-a"), "");
+        assert_eq!(sanitized_display_name("a\tb\nc", "proj-a"), "abc");
+        let long = "あ".repeat(100);
+        assert_eq!(sanitized_display_name(&long, "proj-a").chars().count(), 64);
+    }
 }
