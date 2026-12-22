@@ -24,6 +24,25 @@ pub use keys::encode_key;
 pub use session::{Session, SessionConfig};
 pub use view::ViewSession;
 
+/// Scrollback lines kept per session grid. This was previously
+/// left to the alacritty_terminal default (also 10000); it is
+/// pinned here so every grid TermLink creates (Core VT state,
+/// GUI mirror, local fallback) keeps the same history and a
+/// dependency default change cannot silently shorten the
+/// scrollable range (2026-12-22 feedback). 10000 lines at the
+/// usual widths is a few MB per session at most, in line with
+/// the lightweight requirement. Snapshot restoration carries
+/// at most SNAPSHOT_HISTORY_LINES of these across a reconnect.
+pub const SCROLLBACK_LINES: usize = 10_000;
+
+/// Terminal engine configuration shared by every grid.
+pub fn terminal_config() -> alacritty_terminal::term::Config {
+    alacritty_terminal::term::Config {
+        scrolling_history: SCROLLBACK_LINES,
+        ..Default::default()
+    }
+}
+
 /// Terminal session dimensions, in character cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSize {
@@ -44,8 +63,36 @@ impl Default for TerminalSize {
 mod tests {
     use super::*;
     use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::grid::Dimensions;
     use alacritty_terminal::term::{Config, Term, TermMode};
     use alacritty_terminal::vte::ansi::Processor;
+
+    #[test]
+    fn scrollback_history_is_pinned_and_kept() {
+        // The scrollable range must not silently shrink: the
+        // shared config pins 10000 lines, and feeding more
+        // lines than the screen holds keeps them in history.
+        assert_eq!(terminal_config().scrolling_history, SCROLLBACK_LINES);
+        assert_eq!(SCROLLBACK_LINES, 10_000);
+        let size = TerminalSize {
+            columns: 40,
+            rows: 10,
+        };
+        let mut term = Term::new(terminal_config(), &size, VoidListener);
+        let mut processor = Processor::new();
+        for index in 0..500 {
+            feed(
+                &mut term,
+                &mut processor,
+                format!("line-{index}\r\n").as_bytes(),
+            );
+        }
+        assert!(
+            term.grid().history_size() >= 490,
+            "history {}",
+            term.grid().history_size()
+        );
+    }
 
     #[test]
     fn default_size_is_80x24() {

@@ -240,6 +240,142 @@ fn stored_project_name(project: &Project) -> String {
     }
 }
 
+/// Case-folded project identity key. Project ids arrive from
+/// several sources (the initial project, GUI-created projects,
+/// hook registrations written by hand or by another tool) and
+/// their capitalisation is not consistent: the initial
+/// "TermLink" and a hook-registered "termlink" are the same
+/// project to the user, and a project renamed to "CodexBridge"
+/// (display name only, id unchanged) is the same project as a
+/// session registered under the id "CodexBridge". Identity is
+/// therefore resolved on the folded id *or* display name, so
+/// adding or renaming a project never creates a visible
+/// duplicate of one that already exists (2026-12-22 feedback).
+fn fold_project_key(key: &str) -> String {
+    key.trim().to_lowercase()
+}
+
+fn project_matches_key(project: &Project, key: &str) -> bool {
+    let folded = fold_project_key(key);
+    !folded.is_empty()
+        && (fold_project_key(&project.project_id) == folded
+            || fold_project_key(&project.name) == folded)
+}
+
+fn projects_are_duplicates(a: &Project, b: &Project) -> bool {
+    project_matches_key(a, &b.project_id) || project_matches_key(a, &b.name)
+}
+
+/// Merge projects that resolve to the same identity (see
+/// [`fold_project_key`]) into the earliest one, keeping every
+/// tab. This only changes this window's view: stored project
+/// definitions, the session ledger and history are untouched,
+/// and a stored duplicate definition simply merges again on
+/// the next load. Tabs already present under the same tab id
+/// are not duplicated.
+fn merge_duplicate_projects(projects: &mut Vec<Project>, active_project: &mut usize) {
+    loop {
+        let mut pair = None;
+        'outer: for i in 0..projects.len() {
+            for j in (i + 1)..projects.len() {
+                if projects_are_duplicates(&projects[i], &projects[j]) {
+                    pair = Some((i, j));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((survivor_index, absorbed_index)) = pair else {
+            return;
+        };
+        let absorbed = projects.remove(absorbed_index);
+        let survivor = &mut projects[survivor_index];
+        // A custom display name wins over the default (id) form.
+        if survivor.name == survivor.project_id && absorbed.name != absorbed.project_id {
+            survivor.name = absorbed.name.clone();
+        }
+        // An empty survivor (the initial placeholder) adopts the
+        // absorbed project's root; otherwise only fill a gap.
+        if absorbed.cwd.is_some() && (survivor.tabs.is_empty() || survivor.cwd.is_none()) {
+            survivor.cwd = absorbed.cwd.clone();
+        }
+        let tab_offset = survivor.tabs.len();
+        let absorbed_active = absorbed.active_tab;
+        for tab in absorbed.tabs {
+            if !tab.tab_id.is_empty()
+                && survivor
+                    .tabs
+                    .iter()
+                    .any(|existing| existing.tab_id == tab.tab_id)
+            {
+                continue;
+            }
+            survivor.tabs.push(tab);
+        }
+        if *active_project == absorbed_index {
+            *active_project = survivor_index;
+            if !survivor.tabs.is_empty() {
+                survivor.active_tab = (tab_offset + absorbed_active).min(survivor.tabs.len() - 1);
+            }
+        } else if *active_project > absorbed_index {
+            *active_project -= 1;
+        }
+        if survivor.active_tab >= survivor.tabs.len() && !survivor.tabs.is_empty() {
+            survivor.active_tab = survivor.tabs.len() - 1;
+        }
+    }
+}
+
+/// Smallest "Project N" name not already used as an id or
+/// display name. The counter used to restart at 1 on every GUI
+/// start, so adding a project after a restart reused the id
+/// of an existing "Project 1" (2026-12-22 feedback).
+fn next_project_name(projects: &[Project]) -> String {
+    let mut number = 1usize;
+    loop {
+        let candidate = format!("Project {number}");
+        if !projects
+            .iter()
+            .any(|project| project_matches_key(project, &candidate))
+        {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+/// Whether this window may resize its active tab to fit: the
+/// focused window is authoritative (multi-GUI rule), and a tab
+/// that just became active in this window is fitted at once so
+/// switching to it never leaves a grid smaller than the window
+/// with unused space below the prompt (2026-12-22 feedback).
+fn should_resize_active_tab(focused: bool, active_tab_changed: bool) -> bool {
+    focused || active_tab_changed
+}
+
+/// Selection start/end cells for a drag that just started.
+/// egui only reports `drag_started` after the pointer moves
+/// past its click distance (6pt, almost a whole character at
+/// the default cell width), so anchoring the selection at the
+/// current position shifted the start away from where the
+/// user actually pressed (2026-12-22 feedback: the cursor
+/// felt offset and copying was hard to aim). Anchor at the
+/// press origin and extend to the current position.
+fn drag_selection_points(
+    press_origin: Option<egui::Pos2>,
+    current: egui::Pos2,
+    rect: egui::Rect,
+    cell_w: f32,
+    cell_h: f32,
+    size: TerminalSize,
+    display_offset: usize,
+) -> ((Point, Side), (Point, Side)) {
+    let start_pos = press_origin.unwrap_or(current);
+    (
+        widget::cell_at_height(start_pos, rect, cell_w, cell_h, size, display_offset),
+        widget::cell_at_height(current, rect, cell_w, cell_h, size, display_offset),
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabKind {
     Human,
@@ -699,7 +835,13 @@ struct App {
     started: Instant,
     first_frame_ms: Option<f64>,
     selftest: Option<SelfTest>,
-    next_project_number: usize,
+    /// Cell size of the terminal area as last computed from
+    /// this window, so new tabs are created at the size they
+    /// will be shown at instead of the 80x24 default.
+    last_terminal_size: TerminalSize,
+    /// Identity of the tab active last frame, to fit a tab to
+    /// this window as soon as it becomes active here.
+    last_active_tab_key: String,
     /// Persisted application settings (M7). Numeric defaults are
     /// provisional and stay unfinalised until the user decides.
     settings: AppSettings,
@@ -801,7 +943,8 @@ impl App {
             started: Instant::now(),
             first_frame_ms: None,
             selftest: selftest.map(SelfTest::new),
-            next_project_number: 1,
+            last_terminal_size: TerminalSize::default(),
+            last_active_tab_key: String::new(),
             settings: AppSettings::default(),
             settings_baseline: AppSettings::default(),
             settings_open: false,
@@ -988,7 +1131,7 @@ impl App {
         if let Some(project_index) = self
             .projects
             .iter()
-            .position(|project| project.project_id == project_id)
+            .position(|project| project_matches_key(project, &project_id))
         {
             self.active_project = project_index;
             if let Some(tab_index) = self.projects[project_index]
@@ -1050,7 +1193,7 @@ impl App {
             env,
             init_script,
         };
-        match Session::spawn(TerminalSize::default(), &config, move || {
+        match Session::spawn(self.last_terminal_size, &config, move || {
             ctx.request_repaint();
         }) {
             Ok(session) => Some((session, session_id, history_inbox)),
@@ -1096,7 +1239,9 @@ impl App {
             return;
         }
         if tab.commands.is_some() && !tab.tab_id.is_empty() {
-            let size = tab.size();
+            // Restart at this window's size, not the size the
+            // ended session happened to have.
+            let size = self.last_terminal_size;
             let tab_id = tab.tab_id.clone();
             if let Some(core) = &self.core {
                 let _ = core.commands.send(CoreCommand::RestartTab {
@@ -1140,8 +1285,7 @@ impl App {
 
     fn add_project_local(&mut self) {
         let cwd = std::env::var_os("USERPROFILE").map(PathBuf::from);
-        let name = format!("Project {}", self.next_project_number);
-        self.next_project_number += 1;
+        let name = next_project_name(&self.projects);
         let tab = self.spawn_local_tab(cwd.clone(), &name.clone());
         self.projects.push(Project {
             project_id: name.clone(),
@@ -1159,8 +1303,7 @@ impl App {
             return;
         }
         let cwd = std::env::var_os("USERPROFILE").map(PathBuf::from);
-        let name = format!("Project {}", self.next_project_number);
-        self.next_project_number += 1;
+        let name = next_project_name(&self.projects);
         self.projects.push(Project {
             project_id: name.clone(),
             name,
@@ -1210,8 +1353,8 @@ impl App {
                 .as_ref()
                 .map(|path| path.to_string_lossy().to_string())
                 .unwrap_or_default(),
-            cols: 80,
-            rows: 24,
+            cols: self.last_terminal_size.columns,
+            rows: self.last_terminal_size.rows,
         });
         if sent.is_err() {
             self.pending_creates.remove(&request_id);
@@ -1307,7 +1450,7 @@ impl App {
         if let Some(index) = self
             .projects
             .iter()
-            .position(|project| project.project_id == key)
+            .position(|project| project_matches_key(project, &key))
         {
             return index;
         }
@@ -1453,6 +1596,7 @@ impl App {
         for session_id in snapshot_requests {
             self.request_snapshot(&session_id);
         }
+        merge_duplicate_projects(&mut self.projects, &mut self.active_project);
         self.restore_selection();
         // First run with no live human session: open one tab in
         // the initial project. Reconnects with live sessions
@@ -1959,7 +2103,7 @@ impl App {
                     if let Some(project) = self
                         .projects
                         .iter_mut()
-                        .find(|project| project.project_id == project_id)
+                        .find(|project| project_matches_key(project, &project_id))
                     {
                         // A rename this window made while Core
                         // was unreachable wins over the stored
@@ -1967,7 +2111,7 @@ impl App {
                         if !self
                             .pending_project_renames
                             .iter()
-                            .any(|(id, _, _)| id == &project_id)
+                            .any(|(id, _, _)| fold_project_key(id) == fold_project_key(&project_id))
                         {
                             project.name = name;
                         }
@@ -1995,6 +2139,7 @@ impl App {
                 _ => {}
             }
         }
+        merge_duplicate_projects(&mut self.projects, &mut self.active_project);
         self.tab_state_loaded = true;
         self.restore_selection();
         self.flush_pending_project_renames();
@@ -2022,10 +2167,14 @@ impl App {
     fn apply_project_rename(&mut self, project_id: &str, stored_name: &str) {
         let display = project_display_name(project_id, stored_name);
         for project in &mut self.projects {
-            if project.project_id == project_id {
+            if fold_project_key(&project.project_id) == fold_project_key(project_id) {
                 project.name = display.clone();
             }
         }
+        // Renaming onto an existing project's id or name makes
+        // the two the same project to the user; merge instead
+        // of showing the name twice.
+        merge_duplicate_projects(&mut self.projects, &mut self.active_project);
         if self.history_tab_only && self.history_tab_project_id == project_id {
             self.history_tab_label = format!("{} / {}", display, self.history_tab_title);
         }
@@ -2139,7 +2288,7 @@ impl App {
         let cwd = self
             .projects
             .iter()
-            .find(|project| project.project_id == project_id)
+            .find(|project| fold_project_key(&project.project_id) == fold_project_key(&project_id))
             .and_then(|project| project.cwd.as_ref())
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_default();
@@ -4330,9 +4479,12 @@ impl App {
             }
         } else if response.drag_started_by(egui::PointerButton::Primary) {
             if let Some(pos) = pointer {
-                let (point, side) = widget::cell_at_height(pos, rect, cell_w, cell_h, size, offset);
+                let press_origin = ctx.input(|input| input.pointer.press_origin());
+                let ((start, start_side), (end, end_side)) =
+                    drag_selection_points(press_origin, pos, rect, cell_w, cell_h, size, offset);
                 if let Some(session) = self.active_tab_mut() {
-                    session.start_selection(point, side, SelectionType::Simple);
+                    session.start_selection(start, start_side, SelectionType::Simple);
+                    session.update_selection(end, end_side);
                 }
             }
         } else if response.dragged_by(egui::PointerButton::Primary) {
@@ -4561,15 +4713,35 @@ impl eframe::App for App {
         let mut font_size = font_size;
         let size = widget::cells_for_size_height(avail, cell_w, cell_h);
         if self.selftest.is_none() {
+            // Remember the fitted size so tabs created or
+            // restarted from this window start at it instead of
+            // the 80x24 default.
+            self.last_terminal_size = size;
             // Multi-GUI size authority: only the focused window
             // resizes its active tab (and thereby the Core
             // ConPTY/VT grid). Unfocused windows adopt the
             // broadcast size and render that grid scaled to fit,
             // instead of every window resizing every tab to its
             // own size and desynchronising cursor/wrap positions
-            // from the program's grid.
+            // from the program's grid. A tab that just became
+            // active in this window is fitted immediately, so
+            // switching to it never leaves a grid smaller than
+            // the window (unused space below the prompt, output
+            // scrolled off the top that would have fitted).
             let focused = ctx.input(|input| input.viewport().focused).unwrap_or(true);
-            if focused {
+            let active_tab_key = self
+                .projects
+                .get(self.active_project)
+                .and_then(|project| {
+                    project
+                        .tabs
+                        .get(project.active_tab)
+                        .map(|tab| format!("{}\u{1}{}", project.project_id, Self::tab_key(tab)))
+                })
+                .unwrap_or_default();
+            let active_tab_changed = active_tab_key != self.last_active_tab_key;
+            self.last_active_tab_key = active_tab_key;
+            if should_resize_active_tab(focused, active_tab_changed) {
                 let project_index = self.active_project;
                 let tab_index = self.projects[project_index].active_tab;
                 if let Some(tab) = self.projects[project_index].tabs.get_mut(tab_index) {
@@ -5419,5 +5591,155 @@ mod tests {
         click(&mut frame, left_edge, egui::PointerButton::Primary);
         assert!(egui::Popup::is_id_open(&ctx, list_popup_id.get()));
         assert!(!egui::Popup::is_id_open(&ctx, menu_popup_id.get()));
+    }
+
+    fn test_project(name: &str, project_id: &str, tab_ids: &[&str]) -> Project {
+        let (commands, _receiver) = std::sync::mpsc::channel::<CoreCommand>();
+        Project {
+            name: name.to_string(),
+            project_id: project_id.to_string(),
+            cwd: None,
+            tabs: tab_ids
+                .iter()
+                .map(|tab_id| {
+                    Tab::remote(
+                        String::new(),
+                        TabKind::Human,
+                        tab_id.to_string(),
+                        format!("session-{tab_id}"),
+                        project_id.to_string(),
+                        None,
+                        commands.clone(),
+                    )
+                })
+                .collect(),
+            active_tab: 0,
+        }
+    }
+
+    #[test]
+    fn duplicate_projects_merge_keeping_every_tab() {
+        // Regression (2026-12-22): adding a project and
+        // renaming it to CodexBridge showed CodexBridge twice,
+        // because the renamed project (id "Project 1", display
+        // name "CodexBridge") and the session-registered
+        // project (id "CodexBridge") were treated as different
+        // projects. TermLink/termlink differed only by case.
+        let mut projects = vec![
+            test_project("TermLink", "TermLink", &[]),
+            test_project("CodexBridge", "Project 1", &["human:a"]),
+            test_project("termlink", "termlink", &["human:b", "codex:termlink:t"]),
+            test_project("CodexBridge", "CodexBridge", &["codex:CodexBridge:t"]),
+            test_project("TaskHub", "Project 2", &["human:c"]),
+        ];
+        projects[2].cwd = Some(PathBuf::from("repo-root"));
+        let mut active = 3usize;
+        merge_duplicate_projects(&mut projects, &mut active);
+        let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["TermLink", "CodexBridge", "TaskHub"]);
+        // Every tab survives the merge, in survivor order.
+        let tab_ids: Vec<&str> = projects
+            .iter()
+            .flat_map(|p| p.tabs.iter().map(|t| t.tab_id.as_str()))
+            .collect();
+        assert_eq!(
+            tab_ids,
+            [
+                "human:b",
+                "codex:termlink:t",
+                "human:a",
+                "codex:CodexBridge:t",
+                "human:c"
+            ]
+        );
+        // The empty initial placeholder adopted the absorbed
+        // project's root; selection followed the merged
+        // CodexBridge project and its active tab.
+        assert_eq!(projects[0].cwd, Some(PathBuf::from("repo-root")));
+        assert_eq!(active, 1);
+        assert_eq!(
+            projects[1].tabs[projects[1].active_tab].tab_id,
+            "codex:CodexBridge:t"
+        );
+        // Idempotent: merging again changes nothing.
+        merge_duplicate_projects(&mut projects, &mut active);
+        assert_eq!(projects.len(), 3);
+        assert_eq!(active, 1);
+    }
+
+    #[test]
+    fn project_identity_matches_id_or_name_case_insensitively() {
+        let renamed = test_project("CodexBridge", "Project 1", &[]);
+        assert!(project_matches_key(&renamed, "CodexBridge"));
+        assert!(project_matches_key(&renamed, "codexbridge"));
+        assert!(project_matches_key(&renamed, "Project 1"));
+        assert!(project_matches_key(&renamed, " project 1 "));
+        assert!(!project_matches_key(&renamed, "TaskHub"));
+        assert!(!project_matches_key(&renamed, ""));
+        let initial = test_project("TermLink", "TermLink", &[]);
+        assert!(projects_are_duplicates(
+            &initial,
+            &test_project("termlink", "termlink", &[])
+        ));
+        assert!(!projects_are_duplicates(
+            &initial,
+            &test_project("TaskHub", "Project 2", &[])
+        ));
+    }
+
+    #[test]
+    fn next_project_name_skips_used_numbers() {
+        // Regression (2026-12-22): the add-project counter
+        // restarted at 1 every GUI start and reused ids.
+        let projects = vec![
+            test_project("CodexBridge", "Project 1", &[]),
+            test_project("TaskHub", "Project 2", &[]),
+            test_project("Project 4", "Project 4", &[]),
+        ];
+        assert_eq!(next_project_name(&projects), "Project 3");
+        assert_eq!(next_project_name(&[]), "Project 1");
+        // A display name alone also reserves the number.
+        let projects = vec![test_project("Project 1", "other", &[])];
+        assert_eq!(next_project_name(&projects), "Project 2");
+    }
+
+    #[test]
+    fn drag_selection_anchors_at_press_origin() {
+        // Regression (2026-12-22): drag_started fires only
+        // after the pointer moves past egui's 6pt click
+        // distance; anchoring there shifted the selection
+        // start almost a character from the press point.
+        let rect = egui::Rect::from_min_size(egui::pos2(8.0, 88.0), egui::vec2(960.0, 520.0));
+        let size = TerminalSize {
+            columns: 114,
+            rows: 30,
+        };
+        // Press in column 10, drag started 7pt later (column
+        // 11): the anchor stays in column 10.
+        let press = egui::pos2(8.0 + 10.0 * 8.4 + 4.0, 88.0 + 5.0 * 17.0 + 8.0);
+        let current = press + egui::vec2(7.0, 0.0);
+        let ((start, _), (end, _)) =
+            drag_selection_points(Some(press), current, rect, 8.4, 17.0, size, 0);
+        assert_eq!(start.column.0, 10);
+        assert_eq!(start.line.0, 5);
+        assert_eq!(end.column.0, 11);
+        // Without a press origin the current position anchors.
+        let ((start, _), _) = drag_selection_points(None, current, rect, 8.4, 17.0, size, 0);
+        assert_eq!(start.column.0, 11);
+        // Scrolled up: both points shift into history lines.
+        let ((start, _), (end, _)) =
+            drag_selection_points(Some(press), current, rect, 8.4, 17.0, size, 3);
+        assert_eq!(start.line.0, 2);
+        assert_eq!(end.line.0, 2);
+    }
+
+    #[test]
+    fn resize_authority_focus_or_tab_switch() {
+        assert!(should_resize_active_tab(true, false));
+        assert!(should_resize_active_tab(false, true));
+        assert!(should_resize_active_tab(true, true));
+        // An unfocused window showing the same tab must not
+        // fight the focused window over the grid size.
+        assert!(!should_resize_active_tab(false, false));
     }
 }

@@ -23,7 +23,7 @@ use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
@@ -191,7 +191,7 @@ impl Session {
 
         let (pty_write_tx, pty_write_rx) = channel::<String>();
         let term = Term::new(
-            Config::default(),
+            crate::terminal_config(),
             &size,
             PtyWriteListener { tx: pty_write_tx },
         );
@@ -514,7 +514,7 @@ mod tests {
             columns: 40,
             rows: 5,
         };
-        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut term = Term::new(crate::terminal_config(), &size, VoidListener);
         let mut processor: Processor = Processor::new();
         for line in lines {
             processor.advance(&mut term, format!("{line}\r\n").as_bytes());

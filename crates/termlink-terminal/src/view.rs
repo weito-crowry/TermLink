@@ -11,7 +11,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 
 use crate::session::{grid_lines, search_grid};
@@ -30,7 +30,7 @@ pub struct ViewSession {
 impl ViewSession {
     pub fn new(size: TerminalSize) -> ViewSession {
         ViewSession {
-            term: Term::new(Config::default(), &size, VoidListener),
+            term: Term::new(crate::terminal_config(), &size, VoidListener),
             processor: Processor::new(),
             size,
             bytes_received: 0,
@@ -53,7 +53,7 @@ impl ViewSession {
         cursor_line: i32,
         cursor_column: usize,
     ) {
-        self.term = Term::new(Config::default(), &self.size, VoidListener);
+        self.term = Term::new(crate::terminal_config(), &self.size, VoidListener);
         self.processor = Processor::new();
         // Join without a trailing newline: a final CRLF scrolls
         // the restored screen up one row, leaving the content

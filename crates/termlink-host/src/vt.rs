@@ -22,7 +22,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, Processor};
 
 use termlink_core::json::{base64_decode, base64_encode};
@@ -253,7 +253,11 @@ pub struct VtState {
 impl VtState {
     pub fn new(size: TerminalSize) -> VtState {
         let (tx, reply_rx) = channel::<String>();
-        let term = Term::new(Config::default(), &size, ReplyListener { tx });
+        let term = Term::new(
+            termlink_terminal::terminal_config(),
+            &size,
+            ReplyListener { tx },
+        );
         VtState {
             term,
             processor: Processor::new(),

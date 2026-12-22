@@ -432,4 +432,67 @@ mod tests {
         let (point, _) = cell_at(egui::pos2(-50.0, 9999.0), rect, 10.0, size, 0);
         assert_eq!(point, Point::new(Line(23), Column(0)));
     }
+
+    #[test]
+    fn cells_fill_the_available_height() {
+        // Regression (2026-12-22): the visible row count must
+        // use the whole terminal area height, so output that
+        // fits the window needs no scrolling. A default
+        // 960x600 window leaves roughly 520pt of terminal
+        // height; at the default cell height that is 30 rows,
+        // not the 24-row creation default.
+        let size = cells_for_size_height(egui::vec2(960.0, 520.0), 8.4, CELL_HEIGHT);
+        assert_eq!(size.rows, 30);
+        assert!(size.columns >= 100);
+        // Exactly one cell of slack must not lose a row, and
+        // tiny/huge areas stay inside the clamps.
+        assert_eq!(
+            cells_for_size_height(egui::vec2(800.0, CELL_HEIGHT * 24.0), 8.4, CELL_HEIGHT).rows,
+            24
+        );
+        assert_eq!(
+            cells_for_size_height(egui::vec2(100.0, 10.0), 8.4, CELL_HEIGHT).rows,
+            5
+        );
+        assert_eq!(
+            cells_for_size_height(egui::vec2(8000.0, 8000.0), 8.4, CELL_HEIGHT).rows,
+            200
+        );
+    }
+
+    #[test]
+    fn cell_at_boundaries_and_scaled_cells() {
+        // Mouse-to-cell mapping must agree with drawing: the
+        // same rect origin and cell size, including when a
+        // larger authoritative grid is scaled down to fit a
+        // smaller window (2026-12-22 cursor-offset feedback).
+        let rect = egui::Rect::from_min_size(egui::pos2(8.0, 88.0), egui::vec2(480.0, 260.0));
+        let size = TerminalSize {
+            columns: 114,
+            rows: 30,
+        };
+        // Scaled-down cells: half the default metrics.
+        let (cell_w, cell_h) = (4.2, 8.5);
+        // Top-left corner is cell (0, 0), left side.
+        let (point, side) = cell_at_height(rect.min, rect, cell_w, cell_h, size, 0);
+        assert_eq!(point, Point::new(Line(0), Column(0)));
+        assert_eq!(side, Side::Left);
+        // Just inside the right half of column 10 selects its
+        // right side; the boundary itself belongs to the next
+        // column's left half.
+        let pos = egui::pos2(
+            8.0 + 10.0 * cell_w + cell_w * 0.75,
+            88.0 + 3.0 * cell_h + 1.0,
+        );
+        let (point, side) = cell_at_height(pos, rect, cell_w, cell_h, size, 0);
+        assert_eq!(point, Point::new(Line(3), Column(10)));
+        assert_eq!(side, Side::Right);
+        let pos = egui::pos2(8.0 + 11.0 * cell_w, 88.0 + 3.0 * cell_h);
+        let (point, side) = cell_at_height(pos, rect, cell_w, cell_h, size, 0);
+        assert_eq!(point, Point::new(Line(3), Column(11)));
+        assert_eq!(side, Side::Left);
+        // Bottom-right beyond the grid clamps to the last cell.
+        let (point, _) = cell_at_height(egui::pos2(9999.0, 9999.0), rect, cell_w, cell_h, size, 0);
+        assert_eq!(point, Point::new(Line(29), Column(113)));
+    }
 }
