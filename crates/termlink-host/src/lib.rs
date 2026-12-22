@@ -18,6 +18,7 @@ pub mod client;
 pub mod console;
 pub mod job;
 pub mod ledger;
+pub mod mcp;
 pub mod pipe;
 pub mod protocol;
 pub mod server;
@@ -26,6 +27,7 @@ pub mod vt;
 
 pub use client::{ensure_core, CoreClient};
 pub use ledger::{SessionKind, SessionRecord, SessionState};
+pub use mcp::{run_mcp, McpOptions, McpServer};
 pub use pipe::DEFAULT_PIPE_NAME;
 pub use protocol::{Role, PROTOCOL_VERSION};
 pub use server::{run_core, CoreOptions, CoreOutcome};

@@ -29,6 +29,9 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub enum Role {
     Gui,
     Proxy,
+    /// Read-only MCP server role: same-user only like Gui, but
+    /// restricted to the allowlist in `mcp_method_allowed`.
+    Mcp,
 }
 
 impl Role {
@@ -36,6 +39,7 @@ impl Role {
         match text {
             "gui" => Some(Role::Gui),
             "proxy" => Some(Role::Proxy),
+            "mcp" => Some(Role::Mcp),
             _ => None,
         }
     }
@@ -44,6 +48,7 @@ impl Role {
         match self {
             Role::Gui => "gui",
             Role::Proxy => "proxy",
+            Role::Mcp => "mcp",
         }
     }
 }
@@ -60,6 +65,17 @@ pub fn proxy_method_allowed(method: &str) -> bool {
             | "poll_control"
             | "codex_stdin"
             | "ping"
+    )
+}
+
+/// Methods an MCP (read-only) connection may call. Everything
+/// else is denied before dispatch, so an LLM client can observe
+/// projects, tabs, screens and history but can never send input,
+/// run commands, interrupt, rename, close or shut Core down.
+pub fn mcp_method_allowed(method: &str) -> bool {
+    matches!(
+        method,
+        "ping" | "list_sessions" | "list_history" | "get_tab_state" | "get_screen"
     )
 }
 
@@ -173,10 +189,59 @@ mod tests {
             "rename_tab",
             "rename_project",
             "restart_human_tab",
+            "get_screen",
         ] {
             assert!(!proxy_method_allowed(method), "{method}");
         }
         assert!(proxy_method_allowed("register_codex_session"));
         assert!(proxy_method_allowed("append_chunk"));
+    }
+}
+
+#[cfg(test)]
+mod mcp_role_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_is_read_only() {
+        for method in [
+            "create_human_session",
+            "restart_human_tab",
+            "register_codex_session",
+            "append_chunk",
+            "finish_session",
+            "poll_control",
+            "input",
+            "interrupt",
+            "acquire_lease",
+            "release_lease",
+            "list_held",
+            "held_decide",
+            "codex_stdin",
+            "resize",
+            "delete_history",
+            "pin_history",
+            "get_recording_filter",
+            "set_recording_filter",
+            "apply_retention",
+            "set_tab_state",
+            "close_session",
+            "rename_tab",
+            "rename_project",
+            "subscribe",
+            "shutdown",
+        ] {
+            assert!(!mcp_method_allowed(method), "{method}");
+        }
+        for method in [
+            "ping",
+            "list_sessions",
+            "list_history",
+            "get_tab_state",
+            "get_screen",
+        ] {
+            assert!(mcp_method_allowed(method), "{method}");
+        }
+        assert_eq!(Role::parse("mcp"), Some(Role::Mcp));
     }
 }

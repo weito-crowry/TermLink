@@ -27,8 +27,8 @@ use crate::job::JobGuard;
 use crate::ledger::{now_ms, Ledger, SessionKind, SessionRecord, SessionState};
 use crate::pipe::{self, PipeConnection, PipeListener};
 use crate::protocol::{
-    field_int, field_str, int_value, proxy_method_allowed, read_frame, str_value, write_frame,
-    Role, PROTOCOL_VERSION,
+    field_int, field_str, int_value, mcp_method_allowed, proxy_method_allowed, read_frame,
+    str_value, write_frame, Role, PROTOCOL_VERSION,
 };
 use crate::tabs::{aggregate_tabs, apply_tab_title, restart_source, tab_id_for, TabConfig};
 use crate::vt::VtState;
@@ -494,10 +494,12 @@ fn handle_connection(state: SharedState, connection: PipeConnection, pipe_name: 
         );
         return;
     }
-    if role == Role::Gui {
-        // GUI role is same-user only. A sandbox-side process
-        // claiming the GUI role is rejected even though the pipe
-        // ACL let it connect as Proxy.
+    if role == Role::Gui || role == Role::Mcp {
+        // GUI and MCP roles are same-user only. A sandbox-side
+        // process claiming either role is rejected even though
+        // the pipe ACL let it connect as Proxy. MCP connections
+        // do not count as GUI connections: they must not keep
+        // Core alive past idle exit.
         let own = pipe::current_user_sid();
         let client = pipe::client_user_sid(client_pid);
         if own.is_none() || client.is_none() || own != client {
@@ -505,12 +507,17 @@ fn handle_connection(state: SharedState, connection: PipeConnection, pipe_name: 
                 &mut writer,
                 &[
                     ("type", str_value("error")),
-                    ("error", str_value("gui role requires same user as core")),
+                    (
+                        "error",
+                        str_value(format!("{} role requires same user as core", role.as_str())),
+                    ),
                 ],
             );
             return;
         }
-        state.lock().unwrap().gui_connections += 1;
+        if role == Role::Gui {
+            state.lock().unwrap().gui_connections += 1;
+        }
     }
 
     let (event_tx, event_rx) = channel::<EventFrame>();
@@ -607,6 +614,11 @@ fn dispatch(
             "method {method} is not available to proxy connections"
         ));
     }
+    if role == Role::Mcp && !mcp_method_allowed(method) {
+        return Err(format!(
+            "method {method} is not available to mcp connections"
+        ));
+    }
     match method {
         "ping" => {
             let (sandbox_detected, sandbox_account) = {
@@ -620,7 +632,13 @@ fn dispatch(
             ])
         }
         "list_sessions" => {
-            expire_all_leases(state);
+            // Lease expiry is housekeeping with side effects
+            // (broadcast, operation record); the read-only MCP
+            // role must not trigger it. The GUI expires leases
+            // on its own list refresh.
+            if role != Role::Mcp {
+                expire_all_leases(state);
+            }
             let tab_config = {
                 let data_dir = state.lock().unwrap().data_dir.clone();
                 file_settings(&data_dir)
@@ -659,12 +677,13 @@ fn dispatch(
         "held_decide" => held_decide(state, frame),
         "codex_stdin" => codex_stdin(state, frame),
         "resize" => resize(state, frame),
-        "list_history" => list_history(state, frame),
+        "list_history" => list_history(state, frame, role != Role::Mcp),
         "delete_history" => delete_history(state, frame),
         "pin_history" => pin_history(state, frame),
         "get_recording_filter" => get_recording_filter(state),
         "set_recording_filter" => set_recording_filter(state, frame),
         "get_tab_state" => get_tab_state(state),
+        "get_screen" => get_screen(state, frame),
         "apply_retention" => apply_retention(state),
         "set_tab_state" => set_tab_state(state, frame),
         "close_session" => close_session(state, frame),
@@ -959,14 +978,23 @@ fn ingest_history_inbox(state: &SharedState, session_id: &str) {
     }
 }
 
-fn list_history(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
-    // Pick up anything the shells just wrote before answering.
-    let session_ids: Vec<String> = {
-        let state = state.lock().unwrap();
-        state.sessions.keys().cloned().collect()
-    };
-    for session_id in &session_ids {
-        ingest_history_inbox(state, session_id);
+fn list_history(
+    state: &SharedState,
+    frame: &JsonObject,
+    ingest: bool,
+) -> Result<EventFrame, String> {
+    if ingest {
+        // Pick up anything the shells just wrote before
+        // answering. The read-only MCP role passes ingest=false:
+        // ingestion appends to the history store, and the human
+        // session pump already ingests continuously.
+        let session_ids: Vec<String> = {
+            let state = state.lock().unwrap();
+            state.sessions.keys().cloned().collect()
+        };
+        for session_id in &session_ids {
+            ingest_history_inbox(state, session_id);
+        }
     }
     let data_dir = state.lock().unwrap().data_dir.clone();
     let Some(store) = history_store(&data_dir) else {
@@ -1990,6 +2018,65 @@ fn rename_tab(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, Str
         ],
     );
     Ok(Vec::new())
+}
+
+/// Current screen text of one live session, for the read-only
+/// MCP role (GUI connections may use it too). Reads Core's
+/// in-memory VT state only: nothing is persisted, and the
+/// session is not touched (no activity timestamp, no lease
+/// change), so observing a tab cannot keep Core alive or alter
+/// the session. A session Core no longer holds live reports
+/// available=false instead of an error, so callers can fall
+/// back to saved output.
+fn get_screen(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let session_id = field_str(frame, "session_id").to_string();
+    let requested = field_int(frame, "lines");
+    let lines = if requested > 0 {
+        (requested as usize).min(500)
+    } else {
+        100
+    };
+    let live = {
+        let state = state.lock().unwrap();
+        state.sessions.get(&session_id).cloned()
+    };
+    let Some(live) = live else {
+        return Ok(vec![
+            ("session_id".into(), str_value(session_id)),
+            ("available".into(), JsonValue::Bool(false)),
+        ]);
+    };
+    let live = live.lock().unwrap();
+    let bundle = live.vt.snapshot();
+    let mut texts: Vec<&str> = bundle
+        .current
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect();
+    while texts.last().is_some_and(|line| line.is_empty()) {
+        texts.pop();
+    }
+    let total = texts.len();
+    let tail = &texts[total.saturating_sub(lines)..];
+    Ok(vec![
+        ("session_id".into(), str_value(session_id)),
+        ("available".into(), JsonValue::Bool(true)),
+        ("alt_screen".into(), JsonValue::Bool(bundle.alt_screen)),
+        ("columns".into(), int_value(bundle.current.columns as i64)),
+        ("rows".into(), int_value(bundle.current.rows as i64)),
+        (
+            "cursor_line".into(),
+            int_value(bundle.current.cursor_line as i64),
+        ),
+        (
+            "cursor_column".into(),
+            int_value(bundle.current.cursor_column as i64),
+        ),
+        ("total_lines".into(), int_value(total as i64)),
+        ("truncated".into(), JsonValue::Bool(total > lines)),
+        ("text".into(), str_value(tail.join("\n"))),
+    ])
 }
 
 fn subscribe(

@@ -6,6 +6,7 @@
 //! - `core`: the session-owning Core host (N1), started on demand
 //! - `proxy`: the command proxy used by the Codex hook rewrite (M5)
 //! - `hook`: the Codex `PreToolUse` / `PostToolUse` handler (M5)
+//! - `mcp`: read-only MCP server over stdio for LLM clients
 //!
 //! Keeping one executable at a stable path matters: hook trust is
 //! recorded against the exact hook definition, so a moving path or a
@@ -37,6 +38,7 @@ enum Role {
     Core,
     Proxy,
     Hook,
+    Mcp,
     Help,
     Version,
 }
@@ -47,6 +49,7 @@ fn parse_role(args: &[String]) -> Result<Role, String> {
         Some("core") => Ok(Role::Core),
         Some("proxy") => Ok(Role::Proxy),
         Some("hook") => Ok(Role::Hook),
+        Some("mcp") => Ok(Role::Mcp),
         Some("--help" | "-h" | "help") => Ok(Role::Help),
         Some("--version" | "-V" | "version") => Ok(Role::Version),
         Some(other) => Err(format!("unknown role: {other}")),
@@ -62,6 +65,7 @@ fn print_help() {
     println!("  termlink core     run the Core host (started on demand)");
     println!("  termlink proxy    run as the command proxy (used by hooks)");
     println!("  termlink hook     Codex hook handler (pre|post|register|unregister|check)");
+    println!("  termlink mcp      read-only MCP server over stdio (for LLM clients)");
     println!("  termlink --help   show this help");
     println!("  termlink --version");
 }
@@ -112,6 +116,10 @@ fn main() -> ExitCode {
             let code = cli::run_hook_role(&args[1..]);
             std::process::exit(code);
         }
+        Ok(Role::Mcp) => {
+            let code = cli::run_mcp_role(&args[1..]);
+            std::process::exit(code);
+        }
         Err(message) => {
             eprintln!("termlink: {message}");
             print_help();
@@ -138,6 +146,7 @@ mod tests {
         assert_eq!(parse_role(&args(&["core"])), Ok(Role::Core));
         assert_eq!(parse_role(&args(&["proxy"])), Ok(Role::Proxy));
         assert_eq!(parse_role(&args(&["hook"])), Ok(Role::Hook));
+        assert_eq!(parse_role(&args(&["mcp"])), Ok(Role::Mcp));
     }
 
     #[test]

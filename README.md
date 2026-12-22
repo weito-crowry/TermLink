@@ -9,13 +9,14 @@ Windows向けの軽量ターミナルです。人間用ターミナルとCodex�
 - 操作権リースによるGUIからの標準入力送信と実行中断
 - 選択・コピー・貼り付け、スクロールバック、検索、メニューバー
 - 設定画面とログ保持・清掃の運用
+- 読み取り専用MCPサーバーで、LLMからプロジェクト・タブ・画面・履歴を照会（[docs/mcp.md](docs/mcp.md)）
 
 ## 技術選定
 
 - GUI: Rust + egui（glowレンダラ）
 - ターミナルエンジン: alacritty_terminal
 - セッション接続: portable-pty（ConPTY）
-- 構成: GUI / Core / Proxy / Hook の4ロールを単一exeで担う
+- 構成: GUI / Core / Proxy / Hook / MCP の5ロールを単一exeで担う
 - IPC: Windows Named Pipe（最小ACL、ロール分離）
 - Codex連携: 公式hooks（PreToolUse書き換え / PostToolUse観測）
   + Rustプロキシ。承認・サンドボックス配下でProxyが実行し、

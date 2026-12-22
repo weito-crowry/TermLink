@@ -1,4 +1,5 @@
-//! Argument handling for the `core`, `proxy` and `hook` roles.
+//! Argument handling for the `core`, `proxy`, `hook` and `mcp`
+//! roles.
 //!
 //! These roles are invoked by Codex hooks, not typed by hand, so
 //! the interface favours explicit named arguments that survive
@@ -250,6 +251,33 @@ pub fn run_hook_role(args: &[String]) -> i32 {
         other => {
             eprintln!("termlink hook: unknown subcommand {other}");
             2
+        }
+    }
+}
+
+/// Read-only MCP server role. Stdout is the MCP channel, so
+/// nothing here may print to it; diagnostics go to stderr. The
+/// data directory resolves exactly like the other roles, and
+/// `--pipe` / `TERMLINK_CORE_PIPE` select a non-default Core
+/// (tests, side-by-side instances).
+pub fn run_mcp_role(args: &[String]) -> i32 {
+    let args = Args::new(args);
+    let mut options = termlink_host::McpOptions {
+        data_dir: data_dir(&args),
+        ..Default::default()
+    };
+    if let Some(pipe) = args.flag("--pipe").or_else(|| args.flag("--core-pipe")) {
+        options.pipe_name = pipe;
+    } else if let Ok(pipe) = std::env::var("TERMLINK_CORE_PIPE") {
+        if !pipe.is_empty() {
+            options.pipe_name = pipe;
+        }
+    }
+    match termlink_host::run_mcp(&options) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("termlink mcp: {error}");
+            1
         }
     }
 }
