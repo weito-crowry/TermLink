@@ -793,8 +793,10 @@ impl UiInputBlock {
 /// event itself carries no key, so modifiers decide.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ClipboardKeyAction {
-    /// Ctrl+C (or Ctrl+Insert, indistinguishable here):
-    /// interrupt, never copy. Copy is Ctrl+Shift+C.
+    /// Ctrl+C (or Ctrl+Insert, indistinguishable here) with
+    /// no selection: interrupt. With a selection the same
+    /// event copies instead, matching Windows Terminal
+    /// (2026-12-22 feedback).
     CtrlC,
     /// Ctrl+X: the CAN control character.
     CtrlX,
@@ -805,11 +807,17 @@ enum ClipboardKeyAction {
     Ignore,
 }
 
-fn clipboard_key_action(is_copy: bool, modifiers: egui::Modifiers) -> ClipboardKeyAction {
+fn clipboard_key_action(
+    is_copy: bool,
+    modifiers: egui::Modifiers,
+    has_selection: bool,
+) -> ClipboardKeyAction {
     let plain_ctrl = modifiers.ctrl && !modifiers.shift && !modifiers.alt;
     let no_modifiers = !modifiers.ctrl && !modifiers.shift && !modifiers.alt;
     if is_copy {
-        if plain_ctrl {
+        if plain_ctrl && has_selection {
+            ClipboardKeyAction::CopySelection
+        } else if plain_ctrl {
             ClipboardKeyAction::CtrlC
         } else if no_modifiers {
             ClipboardKeyAction::CopySelection
@@ -822,6 +830,60 @@ fn clipboard_key_action(is_copy: bool, modifiers: egui::Modifiers) -> ClipboardK
         ClipboardKeyAction::ShiftDelete
     } else {
         ClipboardKeyAction::Ignore
+    }
+}
+
+/// What a plain key means while a selection is active,
+/// matching Windows Terminal defaults (2026-12-22): Enter
+/// copies instead of sending a newline, Escape clears the
+/// selection instead of sending ESC, and Shift+Insert
+/// pastes. Without a selection Enter and Escape keep their
+/// terminal encoding. Pure data so routing is unit-testable;
+/// keyboard-owning surfaces (dialogs, search) never reach
+/// here because handle_input returns before this point.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SelectionKeyAction {
+    CopySelection,
+    ClearSelection,
+    Paste,
+    Pass,
+}
+
+fn selection_key_action(
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+    has_selection: bool,
+) -> SelectionKeyAction {
+    let no_modifiers = !modifiers.ctrl && !modifiers.shift && !modifiers.alt;
+    if has_selection && no_modifiers {
+        match key {
+            egui::Key::Enter => return SelectionKeyAction::CopySelection,
+            egui::Key::Escape => return SelectionKeyAction::ClearSelection,
+            _ => {}
+        }
+    }
+    if key == egui::Key::Insert && modifiers.shift && !modifiers.ctrl && !modifiers.alt {
+        return SelectionKeyAction::Paste;
+    }
+    SelectionKeyAction::Pass
+}
+
+/// While the terminal owns the keyboard (no dialog, search
+/// bar, or other keyboard-owning surface open), no button
+/// may keep egui keyboard focus. Otherwise a button clicked
+/// earlier (the status-bar settings button was reported
+/// 2026-12-22) stays focused and a later Enter or Space
+/// typed into the terminal re-activates it, opening the
+/// settings window unprompted; Tab focus navigation has
+/// the same problem, moving focus to a button instead of
+/// reaching the shell for completion. Surfaces that own
+/// the keyboard keep normal focus behaviour.
+fn release_terminal_keyboard_focus(ctx: &egui::Context, block: UiInputBlock) {
+    if block.blocks_terminal_keyboard() {
+        return;
+    }
+    if let Some(id) = ctx.memory(|memory| memory.focused()) {
+        ctx.memory_mut(|memory| memory.surrender_focus(id));
     }
 }
 
@@ -2790,6 +2852,33 @@ impl App {
         }
     }
 
+    /// Whether the active tab has a selection that would
+    /// actually copy something. A selection over blank cells
+    /// can yield empty text; that counts as no selection for
+    /// key routing, so Ctrl+C still interrupts and Enter
+    /// still sends instead of being swallowed by a copy of
+    /// nothing. Whitespace-only text is non-empty and copies.
+    fn has_copyable_selection(&mut self) -> bool {
+        self.active_tab_mut()
+            .and_then(|session| session.selection_text())
+            .map(|text| !text.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Copy the selection and clear it, as Windows Terminal
+    /// does after a copy action (and as right-click copy
+    /// already did here).
+    fn copy_selection_and_clear(&mut self, ctx: &egui::Context) -> bool {
+        if self.copy_selection(ctx) {
+            if let Some(session) = self.active_tab_mut() {
+                session.clear_selection();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// Paste clipboard text into the active session, applying the
     /// bracketed-paste / multi-line confirmation rules.
     fn paste_text(&mut self, text: &str) {
@@ -2981,18 +3070,22 @@ impl App {
     }
 
     /// Clipboard events reaching the terminal (no dialog or
-    /// other keyboard-owning surface open): Ctrl+C is SIGINT
-    /// and Ctrl+X is the control character, as in other
-    /// terminals; copy/paste stay on Ctrl+Shift+C/V. The
-    /// dedicated Copy key still copies the selection, and
-    /// Shift+Delete keeps its key encoding.
+    /// other keyboard-owning surface open), following the
+    /// Windows Terminal defaults (2026-12-22): Ctrl+C copies
+    /// when text is selected and is SIGINT otherwise (the
+    /// same event also covers Ctrl+Insert, which egui-winit
+    /// does not distinguish from Ctrl+C, so with a selection
+    /// it copies and without one it interrupts). Ctrl+X is
+    /// the control character, the dedicated Copy key copies
+    /// the selection, and Shift+Delete keeps its encoding.
     fn handle_clipboard_key(
         &mut self,
         ctx: &egui::Context,
         is_copy: bool,
         modifiers: egui::Modifiers,
     ) {
-        match clipboard_key_action(is_copy, modifiers) {
+        let has_selection = self.has_copyable_selection();
+        match clipboard_key_action(is_copy, modifiers, has_selection) {
             ClipboardKeyAction::CtrlC => self.send_ctrl_c(),
             ClipboardKeyAction::CtrlX => {
                 if self.active_tab_is_codex() && !self.active_tab_human_lease() {
@@ -3015,7 +3108,7 @@ impl App {
                 }
             }
             ClipboardKeyAction::CopySelection => {
-                self.copy_selection(ctx);
+                self.copy_selection_and_clear(ctx);
             }
             ClipboardKeyAction::Ignore => {}
         }
@@ -3059,18 +3152,39 @@ impl App {
     }
 
     /// GUI shortcuts, intercepted before terminal encoding.
-    /// Ctrl+C stays SIGINT; copy/paste use Ctrl+Shift+C/V as in
-    /// other terminals. Returns true when handled.
+    /// Copy/paste follow the Windows Terminal defaults:
+    /// Ctrl+Shift+C/V always copy/paste, Enter copies and
+    /// Escape clears while a selection is active, and
+    /// Shift+Insert pastes (Ctrl+V arrives as a paste event).
+    /// Returns true when handled.
     fn handle_shortcut(
         &mut self,
         ctx: &egui::Context,
         key: egui::Key,
         modifiers: egui::Modifiers,
     ) -> bool {
+        let has_selection = self.has_copyable_selection();
+        match selection_key_action(key, modifiers, has_selection) {
+            SelectionKeyAction::CopySelection => {
+                self.copy_selection_and_clear(ctx);
+                return true;
+            }
+            SelectionKeyAction::ClearSelection => {
+                if let Some(session) = self.active_tab_mut() {
+                    session.clear_selection();
+                }
+                return true;
+            }
+            SelectionKeyAction::Paste => {
+                self.paste_from_clipboard();
+                return true;
+            }
+            SelectionKeyAction::Pass => {}
+        }
         if modifiers.ctrl && modifiers.shift && !modifiers.alt {
             match key {
                 egui::Key::C => {
-                    self.copy_selection(ctx);
+                    self.copy_selection_and_clear(ctx);
                     return true;
                 }
                 egui::Key::V => {
@@ -4548,6 +4662,7 @@ impl eframe::App for App {
                 tab.pump();
             }
         }
+        release_terminal_keyboard_focus(&ctx, self.ui_input_block());
         self.handle_input(&ctx);
         if self.selftest.is_some() {
             ctx.request_repaint();
@@ -4795,6 +4910,12 @@ impl eframe::App for App {
         self.settings_window(&ctx);
         self.rename_tab_window(&ctx);
         self.rename_project_window(&ctx);
+        // Tab focus navigation during the frame can land on a
+        // button after the release at the top; clear it again
+        // so the next frame starts with the terminal owning
+        // the keyboard. A surface opened this frame (settings
+        // via its button) now blocks, so its focus is kept.
+        release_terminal_keyboard_focus(&ctx, self.ui_input_block());
         self.persist_selection_if_changed();
     }
 }
@@ -5290,10 +5411,17 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_clipboard_event_is_sigint_not_copy() {
+    fn ctrl_c_copies_with_selection_and_interrupts_without() {
         // Regression: egui-winit turns Ctrl+C into
         // Event::Copy and never emits the Key event, so
         // Ctrl+C did nothing in the terminal (2026-12-21).
+        // Windows Terminal semantics (2026-12-22): the same
+        // event copies when text is selected and interrupts
+        // otherwise. Ctrl+Insert arrives as the same event
+        // and cannot be distinguished, so it shares this
+        // routing. Dialogs never reach this routing (the
+        // UiInputBlock guard returns first), so their
+        // TextEdit copy/cut is unaffected.
         let mods = |ctrl: bool, shift: bool, alt: bool| egui::Modifiers {
             ctrl,
             shift,
@@ -5301,34 +5429,173 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            clipboard_key_action(true, mods(true, false, false)),
+            clipboard_key_action(true, mods(true, false, false), false),
             ClipboardKeyAction::CtrlC
         );
         assert_eq!(
-            clipboard_key_action(false, mods(true, false, false)),
+            clipboard_key_action(true, mods(true, false, false), true),
+            ClipboardKeyAction::CopySelection
+        );
+        assert_eq!(
+            clipboard_key_action(false, mods(true, false, false), true),
             ClipboardKeyAction::CtrlX
         );
         // Dedicated Copy key (no modifiers) still copies;
         // Shift+Delete keeps its key encoding.
         assert_eq!(
-            clipboard_key_action(true, mods(false, false, false)),
+            clipboard_key_action(true, mods(false, false, false), true),
             ClipboardKeyAction::CopySelection
         );
         assert_eq!(
-            clipboard_key_action(false, mods(false, true, false)),
+            clipboard_key_action(false, mods(false, true, false), false),
             ClipboardKeyAction::ShiftDelete
         );
         // Ctrl+Shift+C/V never arrive as clipboard events
         // (they stay Key events for the GUI shortcuts); if
         // they ever did, they must not become SIGINT.
         assert_eq!(
-            clipboard_key_action(true, mods(true, true, false)),
+            clipboard_key_action(true, mods(true, true, false), true),
             ClipboardKeyAction::Ignore
         );
         assert_eq!(
-            clipboard_key_action(false, mods(true, false, true)),
+            clipboard_key_action(false, mods(true, false, true), false),
             ClipboardKeyAction::Ignore
         );
+    }
+
+    #[test]
+    fn enter_and_escape_act_on_selection_only() {
+        // Windows Terminal defaults (2026-12-22): with a
+        // selection, Enter copies and Escape clears it;
+        // without one both pass through to the terminal
+        // encoding (newline / ESC). Shift+Insert pastes
+        // regardless of selection. This routing is shared by
+        // human and Codex tabs and does not consult the
+        // lease, so copying works on a Codex tab without the
+        // lease while Ctrl+C without a selection still takes
+        // the interrupt path in send_ctrl_c.
+        let mods = |ctrl: bool, shift: bool, alt: bool| egui::Modifiers {
+            ctrl,
+            shift,
+            alt,
+            ..Default::default()
+        };
+        let plain = mods(false, false, false);
+        assert_eq!(
+            selection_key_action(egui::Key::Enter, plain, true),
+            SelectionKeyAction::CopySelection
+        );
+        assert_eq!(
+            selection_key_action(egui::Key::Enter, plain, false),
+            SelectionKeyAction::Pass
+        );
+        assert_eq!(
+            selection_key_action(egui::Key::Escape, plain, true),
+            SelectionKeyAction::ClearSelection
+        );
+        assert_eq!(
+            selection_key_action(egui::Key::Escape, plain, false),
+            SelectionKeyAction::Pass
+        );
+        // Modified Enter/Escape keep their terminal encoding
+        // even with a selection.
+        assert_eq!(
+            selection_key_action(egui::Key::Enter, mods(false, true, false), true),
+            SelectionKeyAction::Pass
+        );
+        assert_eq!(
+            selection_key_action(egui::Key::Escape, mods(true, false, false), true),
+            SelectionKeyAction::Pass
+        );
+        assert_eq!(
+            selection_key_action(egui::Key::Insert, mods(false, true, false), false),
+            SelectionKeyAction::Paste
+        );
+        assert_eq!(
+            selection_key_action(egui::Key::Insert, mods(false, true, false), true),
+            SelectionKeyAction::Paste
+        );
+        assert_eq!(
+            selection_key_action(egui::Key::Insert, plain, true),
+            SelectionKeyAction::Pass
+        );
+    }
+
+    #[test]
+    fn focused_settings_button_does_not_reactivate_from_terminal_keys() {
+        // Regression (2026-12-22): the settings window opened
+        // by itself during keyboard-only use. A button clicked
+        // once keeps egui focus, so Enter/Space typed into the
+        // terminal re-activated it. While the terminal owns
+        // the keyboard the focus is released before widgets
+        // run, so those keys cannot click the button; while a
+        // keyboard-owning surface is open, focus is kept.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let clicks = std::cell::Cell::new(0usize);
+        let button_id = std::cell::Cell::new(egui::Id::NULL);
+        let mut time = 0.0_f64;
+        let mut frame = |events: Vec<egui::Event>, block: UiInputBlock| {
+            time += 0.5;
+            release_terminal_keyboard_focus(&ctx, block);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let response = ui.button("設定");
+                button_id.set(response.id);
+                if response.clicked() {
+                    clicks.set(clicks.get() + 1);
+                }
+            });
+            output.drop_without_applying_deltas();
+            release_terminal_keyboard_focus(&ctx, block);
+        };
+        let key = |key: egui::Key| {
+            vec![
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]
+        };
+        let terminal = UiInputBlock::default();
+        let settings = UiInputBlock {
+            settings: true,
+            ..Default::default()
+        };
+
+        frame(Vec::new(), terminal);
+        // Simulate the earlier click leaving focus on the
+        // button, then typing in the terminal.
+        ctx.memory_mut(|memory| memory.request_focus(button_id.get()));
+        for key_code in [egui::Key::Enter, egui::Key::Space, egui::Key::Tab] {
+            ctx.memory_mut(|memory| memory.request_focus(button_id.get()));
+            frame(key(key_code), terminal);
+            assert_eq!(clicks.get(), 0, "{key_code:?} re-activated the button");
+            assert_eq!(ctx.memory(|memory| memory.focused()), None);
+        }
+        // With a keyboard-owning surface open, focus and
+        // button activation keep working as usual.
+        ctx.memory_mut(|memory| memory.request_focus(button_id.get()));
+        frame(key(egui::Key::Enter), settings);
+        assert_eq!(clicks.get(), 1);
     }
 
     #[test]

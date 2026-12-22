@@ -37,10 +37,12 @@ pub struct AppSettings {
     pub font_size_tenths: i64,
     /// `dark` or `light`. Window-local, not persisted.
     pub theme: String,
-    /// Right click pastes, or copies when text is selected.
-    /// Default off since the 2026-12-19 real-device feedback:
-    /// silently replacing the clipboard was unwanted. Users can
-    /// enable it in settings. Window-local, not persisted.
+    /// Right click pastes, or copies when text is selected
+    /// (Windows Terminal default). Default on since
+    /// 2026-12-22, when the user withdrew the 2026-12-19
+    /// default-off decision and asked to match Windows
+    /// Terminal; it can still be turned off in settings.
+    /// Window-local, not persisted.
     pub right_click_paste: bool,
     /// Maximum history entries kept (provisional: 20,000).
     pub history_limit: i64,
@@ -88,7 +90,7 @@ impl Default for AppSettings {
         AppSettings {
             font_size_tenths: 140,
             theme: "dark".into(),
-            right_click_paste: false,
+            right_click_paste: true,
             history_limit: 20_000,
             output_body_enabled: false,
             output_body_per_run_bytes: 1024 * 1024,
@@ -183,7 +185,7 @@ impl AppSettings {
             // older readers see sane values.
             ("font_size_tenths", JsonValue::Int(140)),
             ("theme", JsonValue::Str("dark".into())),
-            ("right_click_paste", JsonValue::Bool(false)),
+            ("right_click_paste", JsonValue::Bool(true)),
             ("history_limit", JsonValue::Int(self.history_limit)),
             (
                 "output_body_enabled",
@@ -418,7 +420,7 @@ mod tests {
         assert_eq!(settings.output_body_per_run_bytes, 1024 * 1024);
         assert_eq!(settings.output_body_total_bytes, 256 * 1024 * 1024);
         assert_eq!(settings.retention_days, 30);
-        assert!(!settings.right_click_paste);
+        assert!(settings.right_click_paste);
         assert!(!settings.core_resident);
         assert_eq!(settings.short_lived_ms, 5_000);
         assert_eq!(settings.max_finished_tabs, 20);
@@ -437,7 +439,7 @@ mod tests {
         let settings = AppSettings {
             font_size_tenths: 165,
             theme: "light".into(),
-            right_click_paste: true,
+            right_click_paste: false,
             history_limit: 500,
             output_body_enabled: true,
             output_body_per_run_bytes: 2048,
@@ -463,7 +465,7 @@ mod tests {
         assert_eq!(parsed.exe_install_dir, settings.exe_install_dir);
         assert_eq!(parsed.font_size_tenths, 140);
         assert_eq!(parsed.theme, "dark");
-        assert!(!parsed.right_click_paste);
+        assert!(parsed.right_click_paste);
         assert!(parsed.interrupt_confirm);
         assert!(parsed.active_project_id.is_empty());
         assert!(parsed.active_tab_id.is_empty());
@@ -484,10 +486,10 @@ mod tests {
         // versions persisted them) loads with defaults, so a
         // new window is never affected by another window.
         let parsed = AppSettings::from_line(
-            "{\"kind\":\"settings\",\"version\":1,\"right_click_paste\":true,\"theme\":\"light\",\"font_size_tenths\":200,\"active_tab_id\":\"tab-9\"}",
+            "{\"kind\":\"settings\",\"version\":1,\"right_click_paste\":false,\"theme\":\"light\",\"font_size_tenths\":200,\"active_tab_id\":\"tab-9\"}",
         )
         .unwrap();
-        assert!(!parsed.right_click_paste);
+        assert!(parsed.right_click_paste);
         assert_eq!(parsed.theme, "dark");
         assert_eq!(parsed.font_size_tenths, 140);
         assert!(parsed.active_tab_id.is_empty());
