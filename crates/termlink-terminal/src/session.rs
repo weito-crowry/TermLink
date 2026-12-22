@@ -12,6 +12,7 @@
 //!   ALT_SCREEN mode. Rendering must therefore not depend on
 //!   detecting alternate-screen entry or exit.
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -69,6 +70,44 @@ pub struct SessionConfig {
     pub init_script: Option<PathBuf>,
 }
 
+/// Build the child environment from the parent process
+/// environment plus explicit overrides.
+///
+/// portable-pty's `CommandBuilder` base environment re-reads
+/// the registry User/Machine environment on Windows and merges
+/// it over the parent process environment. That resurrects
+/// variables Windows deliberately did not propagate (a user
+/// variable registered with an empty value is absent from
+/// ordinary process environment blocks, yet came back as an
+/// empty string inside TermLink shells) and reverts values the
+/// parent process changed. Clearing the base and replaying the
+/// parent environment keeps the three states exact: undefined
+/// stays undefined, an explicit empty value stays empty, and
+/// a defined value is carried unchanged. Explicit overrides
+/// (TERM, TERMLINK_*) are applied last; name matching is
+/// case-insensitive on Windows, as the OS requires.
+fn apply_environment(
+    cmd: &mut CommandBuilder,
+    parent: Vec<(OsString, OsString)>,
+    explicit: &[(String, String)],
+) {
+    cmd.env_clear();
+    for (key, value) in parent {
+        cmd.env(key, value);
+    }
+    for (key, value) in explicit {
+        cmd.env(key, value);
+    }
+}
+
+/// The current process environment, exactly as inherited.
+/// `std::env::vars_os` reads the process environment block on
+/// Windows, including hidden per-drive variables (`=C:`) and
+/// empty values, matching ordinary process creation.
+fn parent_environment() -> Vec<(OsString, OsString)> {
+    std::env::vars_os().collect()
+}
+
 /// A live terminal session. Dropping it kills the shell process so
 /// closing a tab never leaves a child behind.
 pub struct Session {
@@ -112,13 +151,12 @@ impl Session {
             let escaped = init_script.to_string_lossy().replace('\'', "''");
             cmd.args(["-NoExit", "-Command", &format!(". '{escaped}'")]);
         }
-        cmd.env("TERM", "xterm-256color");
         if let Some(cwd) = &config.cwd {
             cmd.cwd(cwd);
         }
-        for (key, value) in &config.env {
-            cmd.env(key, value);
-        }
+        let mut explicit = vec![("TERM".to_string(), "xterm-256color".to_string())];
+        explicit.extend(config.env.iter().cloned());
+        apply_environment(&mut cmd, parent_environment(), &explicit);
         let child = pair
             .slave
             .spawn_command(cmd)
@@ -507,5 +545,72 @@ mod tests {
         // Three wide chars occupy columns 0..6, so 'a' is column 6.
         assert_eq!(hit.1, 6);
         assert_eq!(hit.2, 8);
+    }
+
+    fn built_command(parent: Vec<(&str, &str)>, explicit: Vec<(&str, &str)>) -> CommandBuilder {
+        let mut cmd = CommandBuilder::new("pwsh.exe");
+        let parent = parent
+            .into_iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+            .collect();
+        let explicit = explicit
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<Vec<_>>();
+        apply_environment(&mut cmd, parent, &explicit);
+        cmd
+    }
+
+    #[test]
+    fn environment_undefined_stays_undefined() {
+        // ENV-01 / ENV-08: a variable absent from the parent
+        // must not be generated, even as an empty string. The
+        // registry is not consulted, so a variable registered
+        // empty for the user stays absent here.
+        let cmd = built_command(vec![("PATH", "C:\\bin")], vec![]);
+        assert!(cmd.get_env("TERMLINK_ENV_TEST_ABSENT").is_none());
+        assert!(cmd.get_env("CONTROL_PLANE_TUNNEL_ID").is_none());
+    }
+
+    #[test]
+    fn environment_empty_and_defined_are_preserved() {
+        // ENV-02 / ENV-03 / ENV-05.
+        let cmd = built_command(
+            vec![
+                ("TERMLINK_ENV_TEST_EMPTY", ""),
+                ("TERMLINK_ENV_TEST_VALUE", "hello"),
+            ],
+            vec![("TERMLINK_ENV_TEST_EXPLICIT_EMPTY", "")],
+        );
+        assert_eq!(
+            cmd.get_env("TERMLINK_ENV_TEST_EMPTY"),
+            Some(std::ffi::OsStr::new(""))
+        );
+        assert_eq!(
+            cmd.get_env("TERMLINK_ENV_TEST_VALUE"),
+            Some(std::ffi::OsStr::new("hello"))
+        );
+        assert_eq!(
+            cmd.get_env("TERMLINK_ENV_TEST_EXPLICIT_EMPTY"),
+            Some(std::ffi::OsStr::new(""))
+        );
+    }
+
+    #[test]
+    fn environment_explicit_override_wins_case_insensitively() {
+        // ENV-06 (explicit override) / ENV-12.
+        let cmd = built_command(
+            vec![("Termlink_Env_Test_Override", "parent")],
+            vec![("TERMLINK_ENV_TEST_OVERRIDE", "explicit")],
+        );
+        assert_eq!(
+            cmd.get_env("termlink_env_test_override"),
+            Some(std::ffi::OsStr::new("explicit"))
+        );
+        let matches = cmd
+            .iter_full_env_as_str()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("TERMLINK_ENV_TEST_OVERRIDE"))
+            .count();
+        assert_eq!(matches, 1);
     }
 }
