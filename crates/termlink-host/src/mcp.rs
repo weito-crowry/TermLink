@@ -518,6 +518,10 @@ struct ProjectDef {
     project_id: String,
     name: String,
     cwd: String,
+    /// Ids and display names of duplicate definitions merged
+    /// into this one, so sessions and history recorded under an
+    /// absorbed id still resolve to the survivor.
+    aliases: Vec<String>,
 }
 
 impl ProjectDef {
@@ -526,6 +530,71 @@ impl ProjectDef {
             &self.project_id
         } else {
             &self.name
+        }
+    }
+
+    fn matches_key(&self, key: &str) -> bool {
+        let folded = fold_project_key(key);
+        !folded.is_empty()
+            && (fold_project_key(&self.project_id) == folded
+                || fold_project_key(self.display_name()) == folded
+                || self
+                    .aliases
+                    .iter()
+                    .any(|alias| fold_project_key(alias) == folded))
+    }
+}
+
+/// Case-folded project identity key, the same rule the GUI
+/// merges duplicates with: ids arrive from several sources with
+/// inconsistent capitalisation ("TermLink" vs "termlink"), and a
+/// display-name rename can collide with another project's id.
+fn fold_project_key(key: &str) -> String {
+    key.trim().to_lowercase()
+}
+
+fn project_defs_are_duplicates(a: &ProjectDef, b: &ProjectDef) -> bool {
+    a.matches_key(&b.project_id) || a.matches_key(b.display_name())
+}
+
+/// Merge duplicate project definitions into the earliest one,
+/// mirroring the GUI's display merge: a custom display name
+/// wins over the default (id) form, an empty root is filled
+/// from the absorbed definition, and absorbed ids/names stay
+/// as aliases. Stored definitions are never rewritten; the
+/// merge is recomputed on every snapshot.
+fn merge_duplicate_project_defs(projects: &mut Vec<ProjectDef>) {
+    loop {
+        let mut pair = None;
+        'outer: for i in 0..projects.len() {
+            for j in (i + 1)..projects.len() {
+                if project_defs_are_duplicates(&projects[i], &projects[j]) {
+                    pair = Some((i, j));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((survivor_index, absorbed_index)) = pair else {
+            return;
+        };
+        let absorbed = projects.remove(absorbed_index);
+        let survivor = &mut projects[survivor_index];
+        if survivor.name.is_empty() && !absorbed.name.is_empty() {
+            survivor.name = absorbed.name.clone();
+        }
+        if survivor.cwd.is_empty() && !absorbed.cwd.is_empty() {
+            survivor.cwd = absorbed.cwd.clone();
+        }
+        for alias in [
+            absorbed.project_id.clone(),
+            absorbed.display_name().to_string(),
+        ]
+        .into_iter()
+        .chain(absorbed.aliases.iter().cloned())
+        {
+            if !survivor.matches_key(&alias) {
+                survivor.aliases.push(alias);
+            }
         }
     }
 }
@@ -550,8 +619,10 @@ fn parse_project_defs(tab_state_jsonl: &str) -> Vec<ProjectDef> {
             project_id,
             name: field_str(&object, "name").to_string(),
             cwd: field_str(&object, "cwd").to_string(),
+            aliases: Vec::new(),
         });
     }
+    merge_duplicate_project_defs(&mut projects);
     projects
 }
 
@@ -581,40 +652,30 @@ impl Snapshot {
     }
 
     /// Project display name, resolving the same identity the GUI
-    /// uses: exact id first, then case-insensitive id or name.
+    /// uses: merged definitions match on folded id, display name
+    /// and absorbed aliases alike.
     fn project_name(&self, project_id: &str) -> String {
-        if let Some(project) = self.projects.iter().find(|p| p.project_id == project_id) {
-            return project.display_name().to_string();
-        }
-        let needle = project_id.to_lowercase();
-        if let Some(project) = self.projects.iter().find(|p| {
-            p.project_id.to_lowercase() == needle || p.display_name().to_lowercase() == needle
-        }) {
+        if let Some(project) = self.projects.iter().find(|p| p.matches_key(project_id)) {
             return project.display_name().to_string();
         }
         project_id.to_string()
     }
 
     /// Resolve a caller-supplied project reference (id or display
-    /// name, case-insensitive) to the canonical project id used
-    /// by sessions. Unknown references resolve to themselves so
-    /// filtering simply finds nothing.
+    /// name, case-insensitive) to the merged project's canonical
+    /// id. A reference naming an absorbed duplicate resolves to
+    /// the survivor, so tab and history filtering covers every
+    /// duplicate's records. Unknown references resolve to
+    /// themselves so filtering simply finds nothing.
     fn resolve_project(&self, reference: &str) -> String {
-        if self.projects.iter().any(|p| p.project_id == reference)
-            || self.records.iter().any(|r| r.project_id == reference)
-        {
-            return reference.to_string();
-        }
-        let needle = reference.to_lowercase();
-        if let Some(project) = self.projects.iter().find(|p| {
-            p.project_id.to_lowercase() == needle || p.display_name().to_lowercase() == needle
-        }) {
+        if let Some(project) = self.projects.iter().find(|p| p.matches_key(reference)) {
             return project.project_id.clone();
         }
+        let needle = fold_project_key(reference);
         if let Some(record) = self
             .records
             .iter()
-            .find(|r| r.project_id.to_lowercase() == needle)
+            .find(|r| fold_project_key(&r.project_id) == needle)
         {
             return record.project_id.clone();
         }
@@ -622,7 +683,8 @@ impl Snapshot {
     }
 
     fn same_project(&self, record_project: &str, canonical: &str) -> bool {
-        record_project == canonical || self.resolve_project(record_project) == canonical
+        fold_project_key(&self.resolve_project(record_project))
+            == fold_project_key(&self.resolve_project(canonical))
     }
 }
 
@@ -1163,19 +1225,20 @@ impl McpServer {
         // display names, like the GUI's duplicate merge.
         let mut projects: Vec<ProjectDef> = snapshot.projects.clone();
         for record in &snapshot.records {
-            let known = projects.iter().any(|p| {
-                p.project_id == record.project_id
-                    || p.project_id.to_lowercase() == record.project_id.to_lowercase()
-                    || p.display_name().to_lowercase() == record.project_id.to_lowercase()
-            });
+            let known = projects.iter().any(|p| p.matches_key(&record.project_id));
             if !known && !record.project_id.is_empty() {
                 projects.push(ProjectDef {
                     project_id: record.project_id.clone(),
                     name: String::new(),
                     cwd: record.cwd.clone(),
+                    aliases: Vec::new(),
                 });
             }
         }
+        // Session-only projects can still duplicate each other
+        // (or a definition) under folded identity.
+        merge_duplicate_project_defs(&mut projects);
+
         let values: Vec<Value> = projects
             .iter()
             .map(|project| {
@@ -1985,6 +2048,45 @@ mod tests {
         };
         assert_eq!(recent.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_project_defs_merge_like_the_gui() {
+        // The 2026-12-25 report: stored definitions "TermLink"
+        // and "termlink" listed as two projects through MCP
+        // while the GUI merged them. A renamed project whose
+        // display name collides with another id merges too.
+        let defs = parse_project_defs(
+            "{\"kind\":\"project\",\"project_id\":\"TermLink\",\"name\":\"\",\"cwd\":\"\"}\n\
+             {\"kind\":\"project\",\"project_id\":\"termlink\",\"name\":\"\",\"cwd\":\"C:\\\\work\\\\t\"}\n\
+             {\"kind\":\"project\",\"project_id\":\"Project 1\",\"name\":\"CodexBridge\",\"cwd\":\"C:\\\\work\\\\c\"}\n\
+             {\"kind\":\"project\",\"project_id\":\"codexbridge\",\"name\":\"\",\"cwd\":\"\"}\n\
+             {\"kind\":\"project\",\"project_id\":\"Other\",\"name\":\"\",\"cwd\":\"\"}\n",
+        );
+        assert_eq!(defs.len(), 3, "{defs:?}");
+        assert_eq!(defs[0].project_id, "TermLink");
+        // Empty survivor root is filled from the absorbed def.
+        assert_eq!(defs[0].cwd, "C:\\work\\t");
+        assert!(defs[0].matches_key("termlink"));
+        assert_eq!(defs[1].project_id, "Project 1");
+        assert_eq!(defs[1].display_name(), "CodexBridge");
+        assert!(defs[1].matches_key("CODEXBRIDGE"));
+
+        // Tabs/history recorded under an absorbed id resolve to
+        // the survivor, from either side of the comparison.
+        let snapshot = Snapshot {
+            from_core: false,
+            warnings: Vec::new(),
+            records: Vec::new(),
+            tabs: Vec::new(),
+            projects: defs,
+        };
+        assert_eq!(snapshot.resolve_project("termlink"), "TermLink");
+        assert_eq!(snapshot.resolve_project("CodexBridge"), "Project 1");
+        assert!(snapshot.same_project("termlink", "TermLink"));
+        assert!(snapshot.same_project("codexbridge", "Project 1"));
+        assert!(!snapshot.same_project("Other", "TermLink"));
+        assert_eq!(snapshot.project_name("termlink"), "TermLink");
     }
 
     #[test]

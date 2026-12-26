@@ -275,19 +275,51 @@ pub fn current_user_sid() -> Option<String> {
     }
 }
 
-/// SID string of the user a client process runs as, for GUI-role
-/// authentication (same user as Core) versus Proxy connections
-/// from the sandbox account.
-pub fn client_user_sid(pid: u32) -> Option<String> {
+/// Same-user decision for GUI/MCP role authentication. Both
+/// SIDs must be readable and identical; an unreadable client SID
+/// (including the sandbox account, whose SID simply differs)
+/// never authenticates.
+pub fn same_user(own: Option<&str>, client: Option<&str>) -> bool {
+    match (own, client) {
+        (Some(own), Some(client)) => own == client,
+        _ => false,
+    }
+}
+
+impl PipeConnection {
+    /// SID string of the user on the other end of this pipe,
+    /// obtained by impersonating the pipe client and reading the
+    /// impersonation token. This is the canonical named-pipe
+    /// client authentication: it works across logon sessions and
+    /// integrity levels, where opening the client process token
+    /// from Core fails (a medium-integrity Core cannot open the
+    /// token of a high-integrity client such as an SSH session,
+    /// even for the same user; measured 2026-12-25). The thread
+    /// reverts to its own token before returning, on every path.
+    pub fn client_user_sid(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            impersonated_client_sid(self.handle)
+                .or_else(|| client_process_user_sid(self.client_pid))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+}
+
+/// Fallback client identification through the client process
+/// token. OpenProcessToken needs PROCESS_QUERY_INFORMATION on
+/// the process handle; the limited variant is not enough.
+fn client_process_user_sid(pid: u32) -> Option<String> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION};
         // SAFETY: handle checked and closed exactly once.
         unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            let process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
             if process.is_null() {
                 return None;
             }
@@ -303,8 +335,20 @@ pub fn client_user_sid(pid: u32) -> Option<String> {
     }
 }
 
+/// Whether a failed client connect is worth retrying: 231
+/// ERROR_PIPE_BUSY (all instances busy between accepts), 2
+/// ERROR_FILE_NOT_FOUND (Core has not created the pipe yet) and
+/// 233 ERROR_PIPE_NOT_CONNECTED (an instance was disconnected
+/// between the client's open and the server's accept, seen on
+/// rapid reconnects 2026-12-25). Anything else, notably access
+/// denied from the ACL, fails at once.
+fn connect_retryable(raw_os_error: Option<i32>) -> bool {
+    matches!(raw_os_error, Some(231) | Some(2) | Some(233))
+}
+
 /// Connect as a client. Retries briefly while all pipe instances
 /// are busy, which happens when Core is between accepts.
+
 pub fn connect_client(pipe_name: &str) -> io::Result<std::fs::File> {
     let mut last_error = None;
     for _ in 0..50 {
@@ -315,8 +359,8 @@ pub fn connect_client(pipe_name: &str) -> io::Result<std::fs::File> {
         {
             Ok(file) => return Ok(file),
             Err(error) => {
-                // 231 = ERROR_PIPE_BUSY, 2 = not created yet.
-                let retryable = matches!(error.raw_os_error(), Some(231) | Some(2));
+                let retryable = connect_retryable(error.raw_os_error());
+
                 last_error = Some(error);
                 if !retryable {
                     break;
@@ -571,21 +615,35 @@ fn acquire_instance_windows(pipe_name: &str) -> io::Result<Option<InstanceGuard>
 #[cfg(windows)]
 fn process_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
     use windows_sys::Win32::System::Threading::OpenProcessToken;
 
-    // SAFETY: token handle checked and closed once; the token
-    // information buffer is sized by the first call; the SID
-    // string is freed with LocalFree after copying.
+    // SAFETY: token handle checked and closed once.
     unsafe {
         let mut token = std::ptr::null_mut();
         if OpenProcessToken(process, TOKEN_QUERY, &mut token) == FALSE {
             return None;
         }
+        let sid = token_user_sid(token);
+        CloseHandle(token);
+        sid
+    }
+}
+
+/// SID string of the user a token belongs to. The caller owns
+/// the token handle and closes it.
+#[cfg(windows)]
+fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::Foundation::FALSE;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
+
+    // SAFETY: the token information buffer is sized by the first
+    // call; the SID string is freed with LocalFree after copying
+    // (inside sid_to_string).
+    unsafe {
         let mut needed: u32 = 0;
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
         if needed == 0 {
-            CloseHandle(token);
             return None;
         }
         let mut buffer = vec![0u8; needed as usize];
@@ -596,12 +654,45 @@ fn process_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> Option<S
             needed,
             &mut needed,
         );
-        CloseHandle(token);
         if ok == FALSE {
             return None;
         }
         let token_user = &*(buffer.as_ptr() as *const TOKEN_USER);
         sid_to_string(token_user.User.Sid)
+    }
+}
+
+/// Impersonate the client on this pipe instance, read the user
+/// SID from the impersonation token, and always revert. The
+/// pipe ACL has already limited who could connect (current user
+/// plus the one sandbox account); this identifies which of them
+/// it is, so GUI/MCP roles stay current-user only and the
+/// sandbox account is rejected by SID mismatch.
+#[cfg(windows)]
+fn impersonated_client_sid(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, TRUE};
+    use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+    // SAFETY: impersonation is reverted on every path after a
+    // successful ImpersonateNamedPipeClient; the thread token
+    // handle is checked and closed exactly once.
+    unsafe {
+        if ImpersonateNamedPipeClient(handle) == FALSE {
+            return None;
+        }
+        let mut token = std::ptr::null_mut();
+        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &mut token);
+        let sid = if opened == FALSE || token.is_null() {
+            None
+        } else {
+            let sid = token_user_sid(token);
+            CloseHandle(token);
+            sid
+        };
+        RevertToSelf();
+        sid
     }
 }
 
@@ -700,5 +791,26 @@ mod tests {
         );
         assert_eq!(pipe_sddl("S-1-5-21-1", None), "D:P(A;;GA;;;S-1-5-21-1)");
         assert!(!pipe_sddl("S-1-5-21-1", Some("S-1-5-21-2")).contains("WD"));
+    }
+
+    #[test]
+    fn same_user_requires_identical_readable_sids() {
+        // The sandbox account connects through the ACL as Proxy,
+        // but its SID differs, so GUI/MCP roles reject it.
+        assert!(same_user(Some("S-1-5-21-1"), Some("S-1-5-21-1")));
+        assert!(!same_user(Some("S-1-5-21-1"), Some("S-1-5-21-2")));
+        assert!(!same_user(Some("S-1-5-21-1"), None));
+        assert!(!same_user(None, Some("S-1-5-21-1")));
+        assert!(!same_user(None, None));
+    }
+
+    #[test]
+    fn connect_retries_only_transient_pipe_errors() {
+        assert!(connect_retryable(Some(231)));
+        assert!(connect_retryable(Some(2)));
+        assert!(connect_retryable(Some(233)));
+        // 5 = ERROR_ACCESS_DENIED from the ACL: never retried.
+        assert!(!connect_retryable(Some(5)));
+        assert!(!connect_retryable(None));
     }
 }

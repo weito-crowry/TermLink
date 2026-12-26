@@ -450,7 +450,6 @@ fn wake_accept(pipe_name: &str) {
 }
 
 fn handle_connection(state: SharedState, connection: PipeConnection, pipe_name: String) {
-    let client_pid = connection.client_pid;
     let connection_id = {
         let mut state = state.lock().unwrap();
         let id = state.next_connection_id;
@@ -501,8 +500,11 @@ fn handle_connection(state: SharedState, connection: PipeConnection, pipe_name: 
         // do not count as GUI connections: they must not keep
         // Core alive past idle exit.
         let own = pipe::current_user_sid();
-        let client = pipe::client_user_sid(client_pid);
-        if own.is_none() || client.is_none() || own != client {
+        // Identify the client by pipe impersonation, not by
+        // opening its process token: the latter fails across
+        // integrity levels (SSH client, 2026-12-25).
+        let client = reader.client_user_sid();
+        if !pipe::same_user(own.as_deref(), client.as_deref()) {
             let _ = write_frame(
                 &mut writer,
                 &[
