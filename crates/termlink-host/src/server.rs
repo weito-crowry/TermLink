@@ -1052,10 +1052,13 @@ fn spawn_human_session(
         // spawn, so GUI edits and hand edits alike take
         // effect on the next session start. The shell
         // integration runs it after the restore diff above
-        // has been applied. There is no IPC method for
-        // this; Proxy/MCP cannot read or change it.
+        // has been applied. A path registration travels as
+        // TERMLINK_STARTUP_SCRIPT, an inline body as the
+        // INLINE_KIND / BODY pair (`spawn_env` owns the
+        // names). There is no IPC method for this;
+        // Proxy/MCP cannot read or change it.
         if let Some(script) = startup_script_for(dir, &tab_id) {
-            env.push(("TERMLINK_STARTUP_SCRIPT".to_string(), script));
+            env.extend(script.spawn_env());
         }
     }
     let (restore_env, remove_env) = restore_state

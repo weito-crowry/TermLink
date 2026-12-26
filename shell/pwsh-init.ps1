@@ -57,25 +57,41 @@
 #   are TermLink's own and never part of the diff. Oversized
 #   entries are omitted and counted, never truncated.
 #
-# - Startup script (2026-12-26): when TERMLINK_STARTUP_SCRIPT
-#   names a script registered for this tab, it runs here,
-#   after the restore state above has been applied by the
-#   spawner (recorded directory and environment diff) and
-#   after the baseline snapshot, before the first prompt.
-#   A .ps1 is dot-sourced into this session, so directory
-#   and environment changes it makes stay in the tab and
-#   are then recorded as environment diff like any other
-#   change (secret-looking names still excluded). A
-#   .cmd/.bat runs through cmd.exe /d /c inheriting the
+# - Startup script (2026-12-26): when a script is
+#   registered for this tab it runs here, after the
+#   restore state above has been applied by the spawner
+#   (recorded directory and environment diff) and after
+#   the baseline snapshot, before the first prompt. Two
+#   forms, never both: TERMLINK_STARTUP_SCRIPT names a
+#   .ps1/.cmd/.bat file, or TERMLINK_STARTUP_SCRIPT_BODY
+#   carries an inline body typed in the GUI with
+#   TERMLINK_STARTUP_SCRIPT_INLINE_KIND saying
+#   powershell or batch. The inline variables are removed
+#   from the environment before the body runs, so child
+#   processes do not inherit the body. PowerShell (file
+#   or inline script block) is dot-sourced into this
+#   session, so directory and environment changes it
+#   makes stay in the tab and are then recorded as
+#   environment diff like any other change
+#   (secret-looking names still excluded); plain
+#   variables and functions defined in the script do not
+#   outlive the call, exactly as with a dot-sourced .ps1
+#   here, so use $global: / function:global: for those.
+#   Batch runs through cmd.exe /d /c inheriting the
 #   restored directory and environment; changes it makes
-#   do not come back into pwsh. A missing file, an
+#   do not come back into pwsh. An inline batch body goes
+#   through a temporary .cmd file (written in the system
+#   OEM code page, which is what cmd.exe reads batch
+#   files in, with line endings normalised to CRLF) that
+#   is deleted when cmd.exe returns. A missing file, an
 #   unsupported extension, or a failing script prints an
 #   error line in the tab and the shell continues; nothing
 #   fails silently. The header line prints before running
-#   so a long script does not look like a frozen tab, and
+#   so a long script does not look like a frozen tab; for
+#   an inline body it names the kind only, never the body.
 #   Ctrl+C interrupts it like any other command. Note a
-#   .ps1 that calls exit ends the tab's shell, as
-#   dot-sourcing implies.
+#   PowerShell script that calls exit ends the tab's
+#   shell, as dot-sourcing implies.
 #
 # If the inbox variable is absent the script does nothing, so
 # dot-sourcing it outside TermLink is harmless.
@@ -292,7 +308,53 @@ function global:Write-TermLinkEnvState {
 
 function global:Invoke-TermLinkStartupScript {
     $scriptPath = $env:TERMLINK_STARTUP_SCRIPT
-    if (-not $scriptPath) { return }
+    $inlineKind = $env:TERMLINK_STARTUP_SCRIPT_INLINE_KIND
+    $inlineBody = $env:TERMLINK_STARTUP_SCRIPT_BODY
+    if (-not $scriptPath -and -not $inlineBody) { return }
+    # The body must not leak into child processes through
+    # the environment; take it out before running anything.
+    Remove-Item Env:TERMLINK_STARTUP_SCRIPT_INLINE_KIND -ErrorAction SilentlyContinue
+    Remove-Item Env:TERMLINK_STARTUP_SCRIPT_BODY -ErrorAction SilentlyContinue
+    if ($inlineBody) {
+        $label = if ($inlineKind -eq 'batch') { 'cmd/bat' } else { 'PowerShell' }
+        try {
+            Write-Host "[TermLink] 起動スクリプト（直接入力・$label）" -ForegroundColor DarkCyan
+            if ($inlineKind -eq 'powershell') {
+                # Dot-source the body as a script block:
+                # environment and directory changes stay in
+                # this tab, as with a .ps1 file. There is no
+                # $PSScriptRoot for an inline body.
+                . ([ScriptBlock]::Create($inlineBody))
+            } elseif ($inlineKind -eq 'batch') {
+                # cmd.exe reads batch files in the OEM code
+                # page and wants CRLF line endings (labels
+                # and goto misbehave on bare LF).
+                $tempPath = [IO.Path]::Combine(
+                    [IO.Path]::GetTempPath(),
+                    'termlink-startup-' + [guid]::NewGuid().ToString('N') + '.cmd')
+                try {
+                    $text = $inlineBody -replace "`r`n", "`n" -replace "`r", "`n" -replace "`n", "`r`n"
+                    if (-not $text.EndsWith("`r`n")) { $text += "`r`n" }
+                    $oem = [Text.Encoding]::GetEncoding(
+                        [Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+                    [IO.File]::WriteAllText($tempPath, $text, $oem)
+                    & cmd.exe /d /c "`"$tempPath`""
+                    $exitCode = $LASTEXITCODE
+                } finally {
+                    Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+                }
+                if ($exitCode -ne 0) {
+                    Write-Host "[TermLink] 起動スクリプト（直接入力・cmd/bat）が終了コード $exitCode で失敗しました" -ForegroundColor Red
+                }
+            } else {
+                Write-Host "[TermLink] 未対応の種別のため起動スクリプト（直接入力）を実行しません: $inlineKind（対応: powershell / batch）" -ForegroundColor Red
+            }
+        } catch {
+            Write-Host "[TermLink] 起動スクリプト（直接入力・$label）の実行に失敗しました" -ForegroundColor Red
+            Write-Host $_.Exception.Message -ForegroundColor Red
+        }
+        return
+    }
     try {
         Write-Host "[TermLink] 起動スクリプト: $scriptPath" -ForegroundColor DarkCyan
         if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {

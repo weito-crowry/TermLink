@@ -18,8 +18,8 @@ pub use chunk_queue::{ChunkQueue, ChunkQueueConfig, ChunkQueueStats};
 pub use settings::{load_settings, save_settings, settings_path, AppSettings};
 pub use startup_script::{
     delete_startup_script, parse_startup_scripts, set_startup_script, startup_script_for,
-    startup_scripts_path, validate_startup_script_path, StartupScriptKind,
-    STARTUP_SCRIPTS_FILE_NAME,
+    startup_scripts_path, validate_startup_script_body, validate_startup_script_path,
+    StartupScript, StartupScriptKind, MAX_STARTUP_SCRIPT_BODY_BYTES, STARTUP_SCRIPTS_FILE_NAME,
 };
 pub use store::{
     atomic_write, filter_history_by_tab_ids, search_history, ChunkRecord, DataStore, HistoryRead,

@@ -2,15 +2,17 @@
 //! registration written to `startup-scripts.jsonl` (the
 //! file route; the GUI dialog writes the same file) runs
 //! when the tab's next session starts, and closing the
-//! tab deletes the registration. Unique pipe and temp
-//! data dir; never touches a running Core or user data.
+//! tab deletes the registration. Covered for both forms:
+//! a .ps1 path and an inline PowerShell body typed in
+//! the GUI. Unique pipe and temp data dir; never touches
+//! a running Core or user data.
 
 #![cfg(windows)]
 
 use std::time::{Duration, Instant};
 
 use termlink_core::json::base64_encode;
-use termlink_core::{set_startup_script, startup_script_for};
+use termlink_core::{set_startup_script, startup_script_for, StartupScript, StartupScriptKind};
 use termlink_host::protocol::{field_str, int_value, str_value};
 use termlink_host::{run_core, CoreClient, CoreOptions, Role};
 
@@ -51,8 +53,17 @@ fn wait_until(secs: u64, mut check: impl FnMut() -> bool, what: &str) {
 
 #[test]
 fn startup_script_runs_on_restart_and_close_deletes_registration() {
+    run_scenario("path", false);
+}
+
+#[test]
+fn inline_startup_script_runs_on_restart_and_close_deletes_registration() {
+    run_scenario("inline", true);
+}
+
+fn run_scenario(tag: &str, inline: bool) {
     let base = std::env::temp_dir().join(format!(
-        "termlink-host-startup-script-{}",
+        "termlink-host-startup-script-{tag}-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&base);
@@ -96,17 +107,22 @@ fn startup_script_runs_on_restart_and_close_deletes_registration() {
     let tab_id = format!("human:{session_id}");
 
     // Register through the file route while the tab runs;
-    // it takes effect on the next session start.
-    set_startup_script(
-        &data_dir,
-        &tab_id,
-        Some(&script.to_string_lossy().to_string()),
-    )
-    .unwrap();
-    assert_eq!(
-        startup_script_for(&data_dir, &tab_id).as_deref(),
-        Some(script.to_string_lossy().as_ref())
-    );
+    // it takes effect on the next session start. The
+    // inline form stores the body itself, exactly as the
+    // GUI dialog writes it.
+    let registration = if inline {
+        StartupScript::Inline {
+            kind: StartupScriptKind::PowerShell,
+            body: format!(
+                "Set-Content -LiteralPath '{}' -Value 'ran'\n",
+                marker.to_string_lossy().replace('\'', "''")
+            ),
+        }
+    } else {
+        StartupScript::Path(script.to_string_lossy().to_string())
+    };
+    set_startup_script(&data_dir, &tab_id, Some(&registration)).unwrap();
+    assert_eq!(startup_script_for(&data_dir, &tab_id), Some(registration));
 
     let send = |gui: &mut CoreClient, session: &str, text: &str| {
         gui.request(
@@ -162,6 +178,13 @@ fn startup_script_runs_on_restart_and_close_deletes_registration() {
     )
     .expect("close_session");
     assert!(startup_script_for(&data_dir, &tab_id).is_none());
+    if inline {
+        // The stored body leaves the file with the tab.
+        let text =
+            std::fs::read_to_string(data_dir.join("startup-scripts.jsonl")).unwrap_or_default();
+        assert!(!text.contains(&tab_id), "{text}");
+        assert!(!text.contains("Set-Content"), "{text}");
+    }
 
     let _ = std::fs::remove_dir_all(&base);
 }

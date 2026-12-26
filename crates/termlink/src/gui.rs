@@ -27,8 +27,10 @@ use termlink_core::settings::{load_settings, merge_settings, save_settings};
 use termlink_core::{
     delete_startup_script, delete_tab_restore, filter_history_by_tab_ids, load_tab_restore,
     resolve_restore_cwd, safe_tab_file_stem, save_tab_restore, search_history, set_startup_script,
-    startup_script_for, tab_restore_path, validate_startup_script_path, AppSettings, DataStore,
-    EnvChangeKind, HistoryRecord, RecordingFilter, TabRestoreState, SECRET_ENV_PATTERNS,
+    startup_script_for, tab_restore_path, validate_startup_script_body,
+    validate_startup_script_path, AppSettings, DataStore, EnvChangeKind, HistoryRecord,
+    RecordingFilter, StartupScript, StartupScriptKind, TabRestoreState,
+    MAX_STARTUP_SCRIPT_BODY_BYTES, SECRET_ENV_PATTERNS,
 };
 
 use termlink_proxy::registration::{check, register, unregister, RegistrationOptions};
@@ -435,18 +437,104 @@ fn show_env_diff_dialog(ctx: &egui::Context, view: &EnvDiffView) -> (bool, egui:
     (close, close_rect)
 }
 
+/// Which registration form the startup-script dialog is
+/// editing. The two forms are exclusive: saving replaces
+/// whichever form was registered before.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StartupScriptMode {
+    Path,
+    Inline,
+}
+
 /// Startup-script registration dialog state for one human
-/// tab (2026-12-26 request). The registration lives in
+/// tab (2026-12-26 request; inline body entry added the
+/// same day). The registration lives in
 /// `<data_dir>/startup-scripts.jsonl`, the same file hand
-/// edits use; the GUI writes only this tab's line.
+/// edits use; the GUI writes only this tab's line. Both
+/// edit buffers survive switching the mode while the
+/// dialog is open, so trying the other form does not
+/// lose what was typed; only the selected form is saved.
 struct StartupScriptView {
     tab_id: String,
     title: String,
-    /// Edit buffer, seeded with the current registration.
-    buffer: String,
+    mode: StartupScriptMode,
+    /// Path edit buffer, seeded from a path registration.
+    path_buffer: String,
+    /// Inline kind selection.
+    inline_kind: StartupScriptKind,
+    /// Inline body edit buffer, seeded from an inline
+    /// registration.
+    body_buffer: String,
     /// Registration as read when the dialog opened.
-    current: Option<String>,
+    current: Option<StartupScript>,
     error: Option<String>,
+    /// Focus the active edit field on the next frame
+    /// (dialog open, mode switch). Not every frame: that
+    /// would steal focus back from the buttons and radios
+    /// and break keyboard navigation.
+    focus_pending: bool,
+}
+
+impl StartupScriptView {
+    fn new(
+        tab_id: String,
+        title: String,
+        current: Option<StartupScript>,
+        error: Option<String>,
+    ) -> StartupScriptView {
+        let (mode, path_buffer, inline_kind, body_buffer) = match &current {
+            Some(StartupScript::Path(path)) => (
+                StartupScriptMode::Path,
+                path.clone(),
+                StartupScriptKind::PowerShell,
+                String::new(),
+            ),
+            Some(StartupScript::Inline { kind, body }) => (
+                StartupScriptMode::Inline,
+                String::new(),
+                *kind,
+                body.clone(),
+            ),
+            None => (
+                StartupScriptMode::Path,
+                String::new(),
+                StartupScriptKind::PowerShell,
+                String::new(),
+            ),
+        };
+        StartupScriptView {
+            tab_id,
+            title,
+            mode,
+            path_buffer,
+            inline_kind,
+            body_buffer,
+            current,
+            error,
+            focus_pending: true,
+        }
+    }
+
+    /// The registration the save button would write, or
+    /// the Japanese reason it cannot be saved. Only the
+    /// selected form is considered; the other buffer is
+    /// ignored, which is what makes the forms exclusive.
+    fn registration(&self) -> Result<StartupScript, String> {
+        match self.mode {
+            StartupScriptMode::Path => {
+                let path = self.path_buffer.trim().to_string();
+                validate_startup_script_path(&path)?;
+                Ok(StartupScript::Path(path))
+            }
+            StartupScriptMode::Inline => {
+                validate_startup_script_body(&self.body_buffer)?;
+                Ok(StartupScript::Inline {
+                    kind: self.inline_kind,
+                    body: self.body_buffer.clone(),
+                })
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -457,64 +545,181 @@ enum StartupScriptAction {
     Cancel,
 }
 
-/// Startup-script dialog: path input with validation,
-/// save / clear / cancel. No file-picker dependency is
-/// bundled, so the path is typed (or pasted) and checked
-/// for a supported extension and existence before saving.
-/// Escape cancels; Enter in the path field saves. While
-/// open it is part of UiInputBlock, so no input leaks to
-/// the terminal behind it. Returns the action plus the
-/// save/clear button rects so headless tests can click
-/// the real widgets.
+/// Widget rects the headless dialog test clicks.
+#[derive(Clone, Copy)]
+struct StartupScriptDialogRects {
+    save: egui::Rect,
+    clear: egui::Rect,
+    path_mode: egui::Rect,
+    inline_mode: egui::Rect,
+    powershell_kind: egui::Rect,
+    batch_kind: egui::Rect,
+}
+
+impl Default for StartupScriptDialogRects {
+    fn default() -> Self {
+        StartupScriptDialogRects {
+            save: egui::Rect::NOTHING,
+            clear: egui::Rect::NOTHING,
+            path_mode: egui::Rect::NOTHING,
+            inline_mode: egui::Rect::NOTHING,
+            powershell_kind: egui::Rect::NOTHING,
+            batch_kind: egui::Rect::NOTHING,
+        }
+    }
+}
+
+/// Startup-script dialog: path registration or inline
+/// body entry (exclusive), save / clear / cancel. No
+/// file-picker dependency is bundled, so a path is typed
+/// (or pasted) and checked for a supported extension and
+/// existence before saving; an inline body is checked
+/// for emptiness and the size cap. Escape cancels; Enter
+/// in the path field saves, while Enter in the body
+/// field inserts a newline like any multi-line editor.
+/// While open it is part of UiInputBlock, so no input
+/// leaks to the terminal behind it. Returns the action
+/// plus widget rects so headless tests can click the
+/// real widgets.
 fn show_startup_script_dialog(
     ctx: &egui::Context,
     view: &mut StartupScriptView,
-) -> (StartupScriptAction, egui::Rect, egui::Rect) {
+) -> (StartupScriptAction, StartupScriptDialogRects) {
     let mut action = StartupScriptAction::None;
     if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
         action = StartupScriptAction::Cancel;
     }
-    let mut save_rect = egui::Rect::NOTHING;
-    let mut clear_rect = egui::Rect::NOTHING;
+    let mut rects = StartupScriptDialogRects::default();
     let mut open = true;
     egui::Window::new(format!("起動スクリプト — {}", view.title))
         .collapsible(false)
         .resizable(true)
-        .default_width(560.0)
+        .default_width(600.0)
         .open(&mut open)
         .show(ctx, |ui| {
             match &view.current {
                 Some(current) => {
-                    ui.label(format!("現在の登録: {current}"));
+                    ui.label(format!("現在の登録: {}", current.describe()));
                 }
                 None => {
                     ui.label("現在の登録: なし");
                 }
             }
-            ui.label("スクリプトのパス（.ps1 / .cmd / .bat）:");
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut view.buffer)
-                    .hint_text("C:\\path\\to\\init.ps1")
-                    .desired_width(520.0),
-            );
-            response.request_focus();
-            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                action = StartupScriptAction::Save;
+            ui.horizontal(|ui| {
+                ui.label("登録方法:");
+                let before = view.mode;
+                let path_mode = ui.radio_value(
+                    &mut view.mode,
+                    StartupScriptMode::Path,
+                    "ファイルパス",
+                );
+                rects.path_mode = path_mode.rect;
+                let inline_mode = ui.radio_value(
+                    &mut view.mode,
+                    StartupScriptMode::Inline,
+                    "直接入力",
+                );
+                rects.inline_mode = inline_mode.rect;
+                if view.mode != before {
+                    view.focus_pending = true;
+                }
+            });
+            match view.mode {
+                StartupScriptMode::Path => {
+                    ui.label("スクリプトのパス（.ps1 / .cmd / .bat）:");
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut view.path_buffer)
+                            .hint_text("C:\\path\\to\\init.ps1")
+                            .desired_width(560.0),
+                    );
+                    if view.focus_pending {
+                        response.request_focus();
+                        view.focus_pending = false;
+                    }
+                    if response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        action = StartupScriptAction::Save;
+                    }
+                }
+                StartupScriptMode::Inline => {
+                    ui.horizontal(|ui| {
+                        ui.label("種別:");
+                        let powershell = ui.radio_value(
+                            &mut view.inline_kind,
+                            StartupScriptKind::PowerShell,
+                            "PowerShell",
+                        );
+                        rects.powershell_kind = powershell.rect;
+                        let batch = ui.radio_value(
+                            &mut view.inline_kind,
+                            StartupScriptKind::Batch,
+                            "cmd・bat",
+                        );
+                        rects.batch_kind = batch.rect;
+                    });
+                    let hint = match view.inline_kind {
+                        StartupScriptKind::PowerShell => {
+                            "$env:MY_VAR = 'value'\nSet-Location C:\\work"
+                        }
+                        StartupScriptKind::Batch => {
+                            "@echo off\nset MY_VAR=value\ncd /d C:\\work"
+                        }
+                    };
+                    let response = ui.add(
+                        egui::TextEdit::multiline(&mut view.body_buffer)
+                            .code_editor()
+                            .hint_text(hint)
+                            .desired_rows(12)
+                            .desired_width(560.0),
+                    );
+                    if view.focus_pending {
+                        response.request_focus();
+                        view.focus_pending = false;
+                    }
+                    // Enter here is a newline, never a save:
+                    // the multi-line field owns it, and
+                    // UiInputBlock keeps it from the
+                    // terminal behind the dialog.
+                    let bytes = view.body_buffer.len();
+                    let size = format!(
+                        "本文: {bytes} バイト / 上限 {MAX_STARTUP_SCRIPT_BODY_BYTES} バイト"
+                    );
+                    if bytes > MAX_STARTUP_SCRIPT_BODY_BYTES {
+                        ui.colored_label(warning_color(ui), size);
+                    } else {
+                        ui.label(size);
+                    }
+                    ui.colored_label(
+                        warning_color(ui),
+                        "直接入力した本文は設定ファイル startup-scripts.jsonl にそのまま保存されます。\
+                         秘密情報（トークン・パスワード等）を本文に書くとファイルに残るため、書かないでください。",
+                    );
+                }
             }
             if let Some(error) = &view.error {
                 ui.colored_label(warning_color(ui), error.clone());
             }
             ui.label(
-                "タブのセッション開始時（再開時）に、作業フォルダ・環境変数の回復の後、                 最初のプロンプトの前に実行されます。.ps1 はこのタブのpwshへドットソースされ、                 環境変数や作業フォルダの変更がタブに残ります。.cmd / .bat はcmd.exeで実行され、                 変更はpwshへ戻りません。設定ファイル startup-scripts.jsonl を直接編集しても同じです。",
+                "タブのセッション開始時（再開時）に、作業フォルダ・環境変数の回復の後、\
+                 最初のプロンプトの前に実行されます。PowerShell（.ps1・直接入力とも）はこのタブのpwshへ\
+                 ドットソース相当で実行され、環境変数や作業フォルダの変更がタブに残ります\
+                 （本文で定義した通常の変数・関数は残りません。$PSScriptRoot もありません）。\
+                 cmd・bat はcmd.exeで実行され、変更はpwshへ戻りません\
+                 （直接入力の本文は一時ファイル経由で実行され、実行後に削除されます）。\
+                 パス登録と直接入力は排他で、保存すると選んだ方法の登録だけが残り、\
+                 既存のもう一方は置き換わります。方法を切り替えても入力途中の内容は\
+                 このダイアログを閉じるまで保持されます。\
+                 設定ファイル startup-scripts.jsonl を直接編集しても同じです。",
             );
             ui.horizontal(|ui| {
                 let save = ui.button("保存");
-                save_rect = save.rect;
+                rects.save = save.rect;
                 if save.clicked() {
                     action = StartupScriptAction::Save;
                 }
                 let clear = ui.button("登録を解除");
-                clear_rect = clear.rect;
+                rects.clear = clear.rect;
                 if clear.clicked() {
                     action = StartupScriptAction::Clear;
                 }
@@ -526,7 +731,7 @@ fn show_startup_script_dialog(
     if !open && action == StartupScriptAction::None {
         action = StartupScriptAction::Cancel;
     }
-    (action, save_rect, clear_rect)
+    (action, rects)
 }
 
 /// Human badge in the history window (light blue washed out on
@@ -1801,9 +2006,10 @@ impl App {
             ));
             // Per-tab startup script, matching the Core
             // path: read fresh from the registration file
-            // at spawn.
+            // at spawn. Path and inline forms travel under
+            // the names `spawn_env` owns.
             if let Some(startup) = startup_script_for(dir, &tab_id) {
-                env.push(("TERMLINK_STARTUP_SCRIPT".to_string(), startup));
+                env.extend(startup.spawn_env());
             }
             let script = dir.join("shell").join("pwsh-init.ps1");
             if let Some(parent) = script.parent() {
@@ -2052,24 +2258,26 @@ impl App {
             .data_dir
             .as_ref()
             .and_then(|dir| startup_script_for(dir, &tab_id));
-        self.startup_script = Some(StartupScriptView {
+        // The dialog opens on whichever form is registered
+        // (path when there is none), with that form's
+        // buffer seeded; the other form starts empty.
+        self.startup_script = Some(StartupScriptView::new(
             tab_id,
             title,
-            buffer: current.clone().unwrap_or_default(),
             current,
-            error: if self.data_dir.is_none() {
+            if self.data_dir.is_none() {
                 Some("データディレクトリが無効なため登録できません".into())
             } else {
                 None
             },
-        });
+        ));
     }
 
     fn startup_script_window(&mut self, ctx: &egui::Context) {
         let Some(mut view) = self.startup_script.take() else {
             return;
         };
-        let (action, _, _) = show_startup_script_dialog(ctx, &mut view);
+        let (action, _) = show_startup_script_dialog(ctx, &mut view);
         match action {
             StartupScriptAction::None => {
                 self.startup_script = Some(view);
@@ -2089,16 +2297,24 @@ impl App {
                 }
             }
             StartupScriptAction::Save => {
-                let path = view.buffer.trim().to_string();
-                match validate_startup_script_path(&path) {
-                    Ok(_) => {
+                // Only the selected form is validated and
+                // saved; it replaces whichever form was
+                // registered before.
+                match view.registration() {
+                    Ok(script) => {
                         if let Some(dir) = &self.data_dir {
-                            match set_startup_script(dir, &view.tab_id, Some(&path)) {
+                            match set_startup_script(dir, &view.tab_id, Some(&script)) {
                                 Ok(()) => {
-                                    self.notice = Some(
-                                        "起動スクリプトを登録しました（次回セッション開始時から実行）"
-                                            .into(),
-                                    );
+                                    self.notice = Some(match &script {
+                                        StartupScript::Path(_) => {
+                                            "起動スクリプトを登録しました（次回セッション開始時から実行）"
+                                                .into()
+                                        }
+                                        StartupScript::Inline { kind, .. } => format!(
+                                            "起動スクリプト（直接入力・{}）を登録しました（次回セッション開始時から実行）",
+                                            kind.label()
+                                        ),
+                                    });
                                 }
                                 Err(error) => {
                                     view.error = Some(format!("保存できませんでした: {error}"));
@@ -2113,7 +2329,8 @@ impl App {
                     }
                     Err(message) => {
                         // Keep the dialog open with the reason;
-                        // a bad path is never saved silently.
+                        // an invalid path or body is never
+                        // saved silently.
                         view.error = Some(message);
                         self.startup_script = Some(view);
                     }
@@ -7335,22 +7552,28 @@ mod tests {
         // Enter-in-field / save / clear / Escape produce the
         // right actions, and terminal typing alone decides
         // nothing (UiInputBlock keeps it from the terminal).
+        // Inline entry (same day): switching to direct input
+        // shows the kind radios and the multi-line field,
+        // typing and Enter go into the body without saving,
+        // switching back keeps both buffers, and only the
+        // selected form is what `registration` would save.
         let ctx = egui::Context::default();
         ctx.set_fonts(egui::FontDefinitions::empty());
-        let mut view = StartupScriptView {
-            tab_id: "human:a".into(),
-            title: "pwsh".into(),
-            buffer: "C:\\init.ps1".into(),
-            current: Some("C:\\init.ps1".into()),
-            error: Some("ファイルが見つかりません".into()),
-        };
+        let mut view = StartupScriptView::new(
+            "human:a".into(),
+            "pwsh".into(),
+            Some(StartupScript::Path("C:\\init.ps1".into())),
+            Some("ファイルが見つかりません".into()),
+        );
+        assert_eq!(view.mode, StartupScriptMode::Path);
+        assert_eq!(view.path_buffer, "C:\\init.ps1");
         let mut time = 0.0_f64;
         let mut frame = |view: &mut StartupScriptView, events: Vec<egui::Event>| {
             time += 0.5;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(900.0, 700.0),
+                    egui::vec2(900.0, 900.0),
                 )),
                 time: Some(time),
                 events,
@@ -7358,8 +7581,7 @@ mod tests {
             };
             let mut result = (
                 StartupScriptAction::None,
-                egui::Rect::NOTHING,
-                egui::Rect::NOTHING,
+                StartupScriptDialogRects::default(),
             );
             let output = ctx.run_ui(input, |ui| {
                 result = show_startup_script_dialog(ui.ctx(), view);
@@ -7372,7 +7594,7 @@ mod tests {
             &mut StartupScriptView,
             Vec<egui::Event>,
         )
-            -> (StartupScriptAction, egui::Rect, egui::Rect),
+            -> (StartupScriptAction, StartupScriptDialogRects),
                      pos: egui::Pos2| {
             frame(view, vec![egui::Event::PointerMoved(pos)]);
             frame(
@@ -7395,25 +7617,105 @@ mod tests {
             )
             .0
         };
-        let (action, save_rect, clear_rect) = frame(&mut view, Vec::new());
+        let (action, rects) = frame(&mut view, Vec::new());
         assert_eq!(action, StartupScriptAction::None);
-        assert!(save_rect.width() > 0.0 && clear_rect.width() > 0.0);
-        // Typing into the field edits the buffer only.
-        let (action, _, _) = frame(&mut view, vec![egui::Event::Text("x".into())]);
+        assert!(rects.save.width() > 0.0 && rects.clear.width() > 0.0);
+        assert!(rects.path_mode.width() > 0.0 && rects.inline_mode.width() > 0.0);
+        // Typing into the path field edits that buffer only.
+        let (action, _) = frame(&mut view, vec![egui::Event::Text("x".into())]);
         assert_eq!(action, StartupScriptAction::None);
-        assert!(view.buffer.ends_with('x'), "{}", view.buffer);
-        // Save and clear buttons produce their actions.
+        assert!(view.path_buffer.ends_with('x'), "{}", view.path_buffer);
+        assert!(view.body_buffer.is_empty());
+
+        // Switch to direct input: kind radios and the
+        // multi-line field appear, typing lands in the body.
         assert_eq!(
-            click(&mut view, &mut frame, save_rect.center()),
+            click(&mut view, &mut frame, rects.inline_mode.center()),
+            StartupScriptAction::None
+        );
+        assert_eq!(view.mode, StartupScriptMode::Inline);
+        let (_, rects) = frame(&mut view, Vec::new());
+        assert!(rects.powershell_kind.width() > 0.0 && rects.batch_kind.width() > 0.0);
+        let (action, _) = frame(&mut view, vec![egui::Event::Text("$env:TL_X = '1'".into())]);
+        assert_eq!(action, StartupScriptAction::None);
+        assert_eq!(view.body_buffer, "$env:TL_X = '1'");
+        // Enter in the body field is a newline, never a
+        // save, and (via UiInputBlock) never reaches the
+        // terminal behind the dialog.
+        let (action, _) = frame(
+            &mut view,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert_eq!(action, StartupScriptAction::None);
+        assert!(
+            view.body_buffer.contains('\n'),
+            "Enter must insert a newline: {:?}",
+            view.body_buffer
+        );
+        let (action, _) = frame(
+            &mut view,
+            vec![egui::Event::Text("Set-Location C:\\work".into())],
+        );
+        assert_eq!(action, StartupScriptAction::None);
+        assert!(view.body_buffer.ends_with("Set-Location C:\\work"));
+        // The path buffer is untouched by inline typing.
+        assert!(view.path_buffer.ends_with('x'), "{}", view.path_buffer);
+
+        // Kind selection is a real radio switch.
+        let (_, rects) = frame(&mut view, Vec::new());
+        assert_eq!(
+            click(&mut view, &mut frame, rects.batch_kind.center()),
+            StartupScriptAction::None
+        );
+        assert_eq!(view.inline_kind, StartupScriptKind::Batch);
+        let (_, rects) = frame(&mut view, Vec::new());
+        assert_eq!(
+            click(&mut view, &mut frame, rects.powershell_kind.center()),
+            StartupScriptAction::None
+        );
+        assert_eq!(view.inline_kind, StartupScriptKind::PowerShell);
+
+        // Only the selected form would be saved.
+        assert_eq!(
+            view.registration(),
+            Ok(StartupScript::Inline {
+                kind: StartupScriptKind::PowerShell,
+                body: view.body_buffer.clone(),
+            })
+        );
+
+        // Switching back to path keeps both buffers; the
+        // (invalid) path is now what would be validated,
+        // so the valid body does not rescue the save.
+        let (_, rects) = frame(&mut view, Vec::new());
+        assert_eq!(
+            click(&mut view, &mut frame, rects.path_mode.center()),
+            StartupScriptAction::None
+        );
+        assert_eq!(view.mode, StartupScriptMode::Path);
+        assert!(view.path_buffer.ends_with('x'), "{}", view.path_buffer);
+        assert!(view.body_buffer.contains("Set-Location"));
+        assert!(view.registration().is_err());
+
+        // Save and clear buttons produce their actions.
+        let (_, rects) = frame(&mut view, Vec::new());
+        assert_eq!(
+            click(&mut view, &mut frame, rects.save.center()),
             StartupScriptAction::Save
         );
-        let (_, _, clear_rect) = frame(&mut view, Vec::new());
+        let (_, rects) = frame(&mut view, Vec::new());
         assert_eq!(
-            click(&mut view, &mut frame, clear_rect.center()),
+            click(&mut view, &mut frame, rects.clear.center()),
             StartupScriptAction::Clear
         );
         // Escape cancels.
-        let (action, _, _) = frame(
+        let (action, _) = frame(
             &mut view,
             vec![egui::Event::Key {
                 key: egui::Key::Escape,
@@ -7424,5 +7726,43 @@ mod tests {
             }],
         );
         assert_eq!(action, StartupScriptAction::Cancel);
+    }
+
+    #[test]
+    fn startup_script_view_seeding_and_body_validation() {
+        // An inline registration opens the dialog in inline
+        // mode with kind and body seeded; no registration
+        // opens in path mode.
+        let inline = StartupScriptView::new(
+            "human:a".into(),
+            "pwsh".into(),
+            Some(StartupScript::Inline {
+                kind: StartupScriptKind::Batch,
+                body: "set TL_X=1\r\n".into(),
+            }),
+            None,
+        );
+        assert_eq!(inline.mode, StartupScriptMode::Inline);
+        assert_eq!(inline.inline_kind, StartupScriptKind::Batch);
+        assert_eq!(inline.body_buffer, "set TL_X=1\r\n");
+        assert!(inline.path_buffer.is_empty());
+        assert_eq!(
+            inline.registration(),
+            Ok(StartupScript::Inline {
+                kind: StartupScriptKind::Batch,
+                body: "set TL_X=1\r\n".into(),
+            })
+        );
+
+        let mut empty = StartupScriptView::new("human:a".into(), "pwsh".into(), None, None);
+        assert_eq!(empty.mode, StartupScriptMode::Path);
+        empty.mode = StartupScriptMode::Inline;
+        let message = empty.registration().unwrap_err();
+        assert!(message.contains("本文"), "{message}");
+        // Oversized bodies are refused with the reason, so
+        // the dialog can show it instead of saving.
+        empty.body_buffer = "a".repeat(MAX_STARTUP_SCRIPT_BODY_BYTES + 1);
+        let message = empty.registration().unwrap_err();
+        assert!(message.contains("上限"), "{message}");
     }
 }
