@@ -10,11 +10,17 @@
 pub mod chunk_queue;
 pub mod json;
 pub mod settings;
+pub mod startup_script;
 pub mod store;
 pub mod tab_restore;
 
 pub use chunk_queue::{ChunkQueue, ChunkQueueConfig, ChunkQueueStats};
 pub use settings::{load_settings, save_settings, settings_path, AppSettings};
+pub use startup_script::{
+    delete_startup_script, parse_startup_scripts, set_startup_script, startup_script_for,
+    startup_scripts_path, validate_startup_script_path, StartupScriptKind,
+    STARTUP_SCRIPTS_FILE_NAME,
+};
 pub use store::{
     atomic_write, filter_history_by_tab_ids, search_history, ChunkRecord, DataStore, HistoryRead,
     HistoryRecord, ObservationEvent, RecordingFilter, RetentionReport,

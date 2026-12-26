@@ -57,6 +57,26 @@
 #   are TermLink's own and never part of the diff. Oversized
 #   entries are omitted and counted, never truncated.
 #
+# - Startup script (2026-12-26): when TERMLINK_STARTUP_SCRIPT
+#   names a script registered for this tab, it runs here,
+#   after the restore state above has been applied by the
+#   spawner (recorded directory and environment diff) and
+#   after the baseline snapshot, before the first prompt.
+#   A .ps1 is dot-sourced into this session, so directory
+#   and environment changes it makes stay in the tab and
+#   are then recorded as environment diff like any other
+#   change (secret-looking names still excluded). A
+#   .cmd/.bat runs through cmd.exe /d /c inheriting the
+#   restored directory and environment; changes it makes
+#   do not come back into pwsh. A missing file, an
+#   unsupported extension, or a failing script prints an
+#   error line in the tab and the shell continues; nothing
+#   fails silently. The header line prints before running
+#   so a long script does not look like a frozen tab, and
+#   Ctrl+C interrupts it like any other command. Note a
+#   .ps1 that calls exit ends the tab's shell, as
+#   dot-sourcing implies.
+#
 # If the inbox variable is absent the script does nothing, so
 # dot-sourcing it outside TermLink is harmless.
 
@@ -269,6 +289,37 @@ function global:Write-TermLinkEnvState {
     }
 }
 
+
+function global:Invoke-TermLinkStartupScript {
+    $scriptPath = $env:TERMLINK_STARTUP_SCRIPT
+    if (-not $scriptPath) { return }
+    try {
+        Write-Host "[TermLink] 起動スクリプト: $scriptPath" -ForegroundColor DarkCyan
+        if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+            Write-Host "[TermLink] 起動スクリプトが見つかりません: $scriptPath" -ForegroundColor Red
+            return
+        }
+        $extension = [IO.Path]::GetExtension($scriptPath).ToLowerInvariant()
+        if ($extension -eq '.ps1') {
+            # Dot-source: environment and directory changes
+            # stay in this tab's session.
+            . $scriptPath
+        } elseif ($extension -eq '.cmd' -or $extension -eq '.bat') {
+            # Batch inherits the restored directory and
+            # environment; its own changes do not return.
+            & cmd.exe /d /c "`"$scriptPath`""
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "[TermLink] 起動スクリプトが終了コード $LASTEXITCODE で失敗しました: $scriptPath" -ForegroundColor Red
+            }
+        } else {
+            Write-Host "[TermLink] 未対応の拡張子のため起動スクリプトを実行しません: $scriptPath（対応: .ps1 / .cmd / .bat）" -ForegroundColor Red
+        }
+    } catch {
+        Write-Host "[TermLink] 起動スクリプトの実行に失敗しました: $scriptPath" -ForegroundColor Red
+        Write-Host $_.Exception.Message -ForegroundColor Red
+    }
+}
+
 Initialize-TermLinkEnvBaseline
 
 try {
@@ -354,3 +405,5 @@ function global:prompt {
         "PS $($executionContext.SessionState.Path.CurrentLocation)> "
     }
 }
+
+Invoke-TermLinkStartupScript

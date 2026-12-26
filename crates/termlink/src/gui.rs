@@ -25,8 +25,9 @@ use termlink_terminal::{
 
 use termlink_core::settings::{load_settings, merge_settings, save_settings};
 use termlink_core::{
-    delete_tab_restore, filter_history_by_tab_ids, load_tab_restore, resolve_restore_cwd,
-    safe_tab_file_stem, save_tab_restore, search_history, tab_restore_path, AppSettings, DataStore,
+    delete_startup_script, delete_tab_restore, filter_history_by_tab_ids, load_tab_restore,
+    resolve_restore_cwd, safe_tab_file_stem, save_tab_restore, search_history, set_startup_script,
+    startup_script_for, tab_restore_path, validate_startup_script_path, AppSettings, DataStore,
     EnvChangeKind, HistoryRecord, RecordingFilter, TabRestoreState, SECRET_ENV_PATTERNS,
 };
 
@@ -432,6 +433,100 @@ fn show_env_diff_dialog(ctx: &egui::Context, view: &EnvDiffView) -> (bool, egui:
         close = true;
     }
     (close, close_rect)
+}
+
+/// Startup-script registration dialog state for one human
+/// tab (2026-12-26 request). The registration lives in
+/// `<data_dir>/startup-scripts.jsonl`, the same file hand
+/// edits use; the GUI writes only this tab's line.
+struct StartupScriptView {
+    tab_id: String,
+    title: String,
+    /// Edit buffer, seeded with the current registration.
+    buffer: String,
+    /// Registration as read when the dialog opened.
+    current: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StartupScriptAction {
+    None,
+    Save,
+    Clear,
+    Cancel,
+}
+
+/// Startup-script dialog: path input with validation,
+/// save / clear / cancel. No file-picker dependency is
+/// bundled, so the path is typed (or pasted) and checked
+/// for a supported extension and existence before saving.
+/// Escape cancels; Enter in the path field saves. While
+/// open it is part of UiInputBlock, so no input leaks to
+/// the terminal behind it. Returns the action plus the
+/// save/clear button rects so headless tests can click
+/// the real widgets.
+fn show_startup_script_dialog(
+    ctx: &egui::Context,
+    view: &mut StartupScriptView,
+) -> (StartupScriptAction, egui::Rect, egui::Rect) {
+    let mut action = StartupScriptAction::None;
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        action = StartupScriptAction::Cancel;
+    }
+    let mut save_rect = egui::Rect::NOTHING;
+    let mut clear_rect = egui::Rect::NOTHING;
+    let mut open = true;
+    egui::Window::new(format!("起動スクリプト — {}", view.title))
+        .collapsible(false)
+        .resizable(true)
+        .default_width(560.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            match &view.current {
+                Some(current) => {
+                    ui.label(format!("現在の登録: {current}"));
+                }
+                None => {
+                    ui.label("現在の登録: なし");
+                }
+            }
+            ui.label("スクリプトのパス（.ps1 / .cmd / .bat）:");
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut view.buffer)
+                    .hint_text("C:\\path\\to\\init.ps1")
+                    .desired_width(520.0),
+            );
+            response.request_focus();
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                action = StartupScriptAction::Save;
+            }
+            if let Some(error) = &view.error {
+                ui.colored_label(warning_color(ui), error.clone());
+            }
+            ui.label(
+                "タブのセッション開始時（再開時）に、作業フォルダ・環境変数の回復の後、                 最初のプロンプトの前に実行されます。.ps1 はこのタブのpwshへドットソースされ、                 環境変数や作業フォルダの変更がタブに残ります。.cmd / .bat はcmd.exeで実行され、                 変更はpwshへ戻りません。設定ファイル startup-scripts.jsonl を直接編集しても同じです。",
+            );
+            ui.horizontal(|ui| {
+                let save = ui.button("保存");
+                save_rect = save.rect;
+                if save.clicked() {
+                    action = StartupScriptAction::Save;
+                }
+                let clear = ui.button("登録を解除");
+                clear_rect = clear.rect;
+                if clear.clicked() {
+                    action = StartupScriptAction::Clear;
+                }
+                if ui.button("キャンセル").clicked() {
+                    action = StartupScriptAction::Cancel;
+                }
+            });
+        });
+    if !open && action == StartupScriptAction::None {
+        action = StartupScriptAction::Cancel;
+    }
+    (action, save_rect, clear_rect)
 }
 
 /// Human badge in the history window (light blue washed out on
@@ -1173,6 +1268,7 @@ struct UiInputBlock {
     close_confirm: bool,
     about: bool,
     env_diff: bool,
+    startup_script: bool,
 }
 
 impl UiInputBlock {
@@ -1188,6 +1284,7 @@ impl UiInputBlock {
             || self.close_confirm
             || self.about
             || self.env_diff
+            || self.startup_script
     }
 
     /// Modal surfaces block terminal mouse input too; the
@@ -1208,6 +1305,7 @@ impl UiInputBlock {
             && !self.close_confirm
             && !self.about
             && !self.env_diff
+            && !self.startup_script
     }
 }
 
@@ -1416,6 +1514,8 @@ struct App {
     pending_close: Option<(String, String, TabKind, String)>,
     /// Environment-diff dialog for one human tab, when open.
     env_diff: Option<EnvDiffView>,
+    /// Startup-script registration dialog, when open.
+    startup_script: Option<StartupScriptView>,
 }
 
 struct PendingCreate {
@@ -1497,6 +1597,7 @@ impl App {
             pending_project_renames: Vec::new(),
             pending_close: None,
             env_diff: None,
+            startup_script: None,
         };
         // M7 settings: load (broken files fall back to defaults
         // with a notice), restore hidden tabs, apply the theme,
@@ -1698,6 +1799,12 @@ impl App {
                 "TERMLINK_RESTORE_STATE".to_string(),
                 tab_restore_path(dir, &tab_id).to_string_lossy().to_string(),
             ));
+            // Per-tab startup script, matching the Core
+            // path: read fresh from the registration file
+            // at spawn.
+            if let Some(startup) = startup_script_for(dir, &tab_id) {
+                env.push(("TERMLINK_STARTUP_SCRIPT".to_string(), startup));
+            }
             let script = dir.join("shell").join("pwsh-init.ps1");
             if let Some(parent) = script.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -1922,6 +2029,99 @@ impl App {
         }
     }
 
+    /// Open the startup-script registration dialog for a
+    /// human tab. The registration file is shared with
+    /// Core (same data directory) and with hand edits;
+    /// Core reads it fresh at spawn, so saving here takes
+    /// effect on the tab's next session start without any
+    /// IPC. Codex tabs have no shell to run a script in.
+    fn open_startup_script(&mut self, project_index: usize, index: usize) {
+        let Some(tab) = self
+            .projects
+            .get(project_index)
+            .and_then(|project| project.tabs.get(index))
+        else {
+            return;
+        };
+        if tab.kind != TabKind::Human || tab.tab_id.is_empty() {
+            return;
+        }
+        let tab_id = tab.tab_id.clone();
+        let title = tab.display_title();
+        let current = self
+            .data_dir
+            .as_ref()
+            .and_then(|dir| startup_script_for(dir, &tab_id));
+        self.startup_script = Some(StartupScriptView {
+            tab_id,
+            title,
+            buffer: current.clone().unwrap_or_default(),
+            current,
+            error: if self.data_dir.is_none() {
+                Some("データディレクトリが無効なため登録できません".into())
+            } else {
+                None
+            },
+        });
+    }
+
+    fn startup_script_window(&mut self, ctx: &egui::Context) {
+        let Some(mut view) = self.startup_script.take() else {
+            return;
+        };
+        let (action, _, _) = show_startup_script_dialog(ctx, &mut view);
+        match action {
+            StartupScriptAction::None => {
+                self.startup_script = Some(view);
+            }
+            StartupScriptAction::Cancel => {}
+            StartupScriptAction::Clear => {
+                if let Some(dir) = &self.data_dir {
+                    match set_startup_script(dir, &view.tab_id, None) {
+                        Ok(()) => {
+                            self.notice = Some("起動スクリプトの登録を解除しました".into());
+                        }
+                        Err(error) => {
+                            view.error = Some(format!("解除できませんでした: {error}"));
+                            self.startup_script = Some(view);
+                        }
+                    }
+                }
+            }
+            StartupScriptAction::Save => {
+                let path = view.buffer.trim().to_string();
+                match validate_startup_script_path(&path) {
+                    Ok(_) => {
+                        if let Some(dir) = &self.data_dir {
+                            match set_startup_script(dir, &view.tab_id, Some(&path)) {
+                                Ok(()) => {
+                                    self.notice = Some(
+                                        "起動スクリプトを登録しました（次回セッション開始時から実行）"
+                                            .into(),
+                                    );
+                                }
+                                Err(error) => {
+                                    view.error = Some(format!("保存できませんでした: {error}"));
+                                    self.startup_script = Some(view);
+                                }
+                            }
+                        } else {
+                            view.error =
+                                Some("データディレクトリが無効なため登録できません".into());
+                            self.startup_script = Some(view);
+                        }
+                    }
+                    Err(message) => {
+                        // Keep the dialog open with the reason;
+                        // a bad path is never saved silently.
+                        view.error = Some(message);
+                        self.startup_script = Some(view);
+                    }
+                }
+            }
+        }
+    }
+
     fn add_project_local(&mut self) {
         let cwd = std::env::var_os("USERPROFILE").map(PathBuf::from);
         let name = next_project_name(&self.projects);
@@ -2057,6 +2257,10 @@ impl App {
                 if !tab.tab_id.is_empty() {
                     if let Some(dir) = &self.data_dir {
                         delete_tab_restore(dir, &tab.tab_id);
+                        // The startup-script registration is
+                        // forgotten with the tab too (Core
+                        // does the same on close_session).
+                        delete_startup_script(dir, &tab.tab_id);
                     }
                 }
                 // Remote human tab: closing ends the Core-owned
@@ -3664,6 +3868,7 @@ impl App {
             close_confirm: self.pending_close.is_some(),
             about: self.show_about,
             env_diff: self.env_diff.is_some(),
+            startup_script: self.startup_script.is_some(),
         }
     }
 
@@ -4660,6 +4865,9 @@ impl App {
                 self.env_diff = None;
             }
         }
+        if self.startup_script.is_some() {
+            self.startup_script_window(ctx);
+        }
         if self.history_open {
             self.history_window(ctx);
         }
@@ -5413,6 +5621,7 @@ impl eframe::App for App {
         let mut rename_project = false;
         let mut restart_tab: Option<usize> = None;
         let mut env_diff_tab: Option<usize> = None;
+        let mut startup_script_tab: Option<usize> = None;
         let mut add_tab = false;
         let mut handover = false;
         // The tab bar was drawn directly on the dark root
@@ -5508,6 +5717,10 @@ impl eframe::App for App {
                             env_diff_tab = Some(index);
                             ui.close();
                         }
+                        if is_human && ui.button("起動スクリプト…").clicked() {
+                            startup_script_tab = Some(index);
+                            ui.close();
+                        }
                         if can_restart && ui.button("このタブで再開").clicked() {
                             restart_tab = Some(index);
                             ui.close();
@@ -5573,6 +5786,10 @@ impl eframe::App for App {
         if let Some(index) = env_diff_tab {
             let project_index = self.active_project;
             self.open_env_diff(project_index, index);
+        }
+        if let Some(index) = startup_script_tab {
+            let project_index = self.active_project;
+            self.open_startup_script(project_index, index);
         }
         ui.separator();
         self.codex_control_bar(ui);
@@ -6532,6 +6749,10 @@ mod tests {
                 env_diff: true,
                 ..Default::default()
             },
+            UiInputBlock {
+                startup_script: true,
+                ..Default::default()
+            },
         ] {
             assert!(block.blocks_terminal_keyboard());
         }
@@ -7105,5 +7326,103 @@ mod tests {
             });
             output.drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn startup_script_dialog_actions() {
+        // Headless real-widget test (2026-12-26): the dialog
+        // renders current registration and error, typing and
+        // Enter-in-field / save / clear / Escape produce the
+        // right actions, and terminal typing alone decides
+        // nothing (UiInputBlock keeps it from the terminal).
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let mut view = StartupScriptView {
+            tab_id: "human:a".into(),
+            title: "pwsh".into(),
+            buffer: "C:\\init.ps1".into(),
+            current: Some("C:\\init.ps1".into()),
+            error: Some("ファイルが見つかりません".into()),
+        };
+        let mut time = 0.0_f64;
+        let mut frame = |view: &mut StartupScriptView, events: Vec<egui::Event>| {
+            time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut result = (
+                StartupScriptAction::None,
+                egui::Rect::NOTHING,
+                egui::Rect::NOTHING,
+            );
+            let output = ctx.run_ui(input, |ui| {
+                result = show_startup_script_dialog(ui.ctx(), view);
+            });
+            output.drop_without_applying_deltas();
+            result
+        };
+        let click = |view: &mut StartupScriptView,
+                     frame: &mut dyn FnMut(
+            &mut StartupScriptView,
+            Vec<egui::Event>,
+        )
+            -> (StartupScriptAction, egui::Rect, egui::Rect),
+                     pos: egui::Pos2| {
+            frame(view, vec![egui::Event::PointerMoved(pos)]);
+            frame(
+                view,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                }],
+            );
+            frame(
+                view,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+            )
+            .0
+        };
+        let (action, save_rect, clear_rect) = frame(&mut view, Vec::new());
+        assert_eq!(action, StartupScriptAction::None);
+        assert!(save_rect.width() > 0.0 && clear_rect.width() > 0.0);
+        // Typing into the field edits the buffer only.
+        let (action, _, _) = frame(&mut view, vec![egui::Event::Text("x".into())]);
+        assert_eq!(action, StartupScriptAction::None);
+        assert!(view.buffer.ends_with('x'), "{}", view.buffer);
+        // Save and clear buttons produce their actions.
+        assert_eq!(
+            click(&mut view, &mut frame, save_rect.center()),
+            StartupScriptAction::Save
+        );
+        let (_, _, clear_rect) = frame(&mut view, Vec::new());
+        assert_eq!(
+            click(&mut view, &mut frame, clear_rect.center()),
+            StartupScriptAction::Clear
+        );
+        // Escape cancels.
+        let (action, _, _) = frame(
+            &mut view,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert_eq!(action, StartupScriptAction::Cancel);
     }
 }

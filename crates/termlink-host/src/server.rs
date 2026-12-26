@@ -19,9 +19,10 @@ use std::time::{Duration, Instant};
 use termlink_core::json::{base64_decode, base64_encode, encode_object, JsonObject, JsonValue};
 use termlink_core::settings::settings_path;
 use termlink_core::{
-    delete_tab_restore, filter_history_by_tab_ids, load_settings, load_tab_restore,
-    resolve_restore_cwd, safe_tab_file_stem, save_tab_restore, search_history, tab_restore_path,
-    AppSettings, DataStore, HistoryRecord, TabRestoreState, SECRET_ENV_PATTERNS,
+    delete_startup_script, delete_tab_restore, filter_history_by_tab_ids, load_settings,
+    load_tab_restore, resolve_restore_cwd, safe_tab_file_stem, save_tab_restore, search_history,
+    startup_script_for, tab_restore_path, AppSettings, DataStore, HistoryRecord, TabRestoreState,
+    SECRET_ENV_PATTERNS,
 };
 use termlink_terminal::{Session, SessionConfig, TerminalSize};
 
@@ -1046,6 +1047,16 @@ fn spawn_human_session(
                 .to_string(),
         ));
         init_script = write_init_script(dir);
+        // Per-tab startup script (2026-12-26): registration
+        // is read fresh from the data directory file at
+        // spawn, so GUI edits and hand edits alike take
+        // effect on the next session start. The shell
+        // integration runs it after the restore diff above
+        // has been applied. There is no IPC method for
+        // this; Proxy/MCP cannot read or change it.
+        if let Some(script) = startup_script_for(dir, &tab_id) {
+            env.push(("TERMLINK_STARTUP_SCRIPT".to_string(), script));
+        }
     }
     let (restore_env, remove_env) = restore_state
         .map(|restore| restore.restore_lists())
@@ -2211,6 +2222,10 @@ fn close_session(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, 
             // handling (separate stores, not deleted here).
             if let Some(dir) = &state.data_dir {
                 delete_tab_restore(dir, &tab_id);
+                // The startup-script registration belongs to
+                // the tab too and is forgotten with it,
+                // matching the restore record.
+                delete_startup_script(dir, &tab_id);
             }
             let ids: Vec<String> = state
                 .ledger

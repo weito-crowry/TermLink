@@ -191,6 +191,8 @@ mod tests {
             "restart_human_tab",
             "get_tab_env",
             "get_screen",
+            "get_startup_script",
+            "set_startup_script",
         ] {
             assert!(!proxy_method_allowed(method), "{method}");
         }
@@ -232,6 +234,8 @@ mod mcp_role_tests {
             "rename_project",
             "subscribe",
             "shutdown",
+            "get_startup_script",
+            "set_startup_script",
         ] {
             assert!(!mcp_method_allowed(method), "{method}");
         }
