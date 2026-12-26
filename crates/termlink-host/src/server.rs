@@ -797,6 +797,22 @@ fn history_inbox_path(data_dir: &PathBuf, session_id: &str) -> PathBuf {
     data_dir.join("history-inbox").join(format!("{safe}.jsonl"))
 }
 
+fn psreadline_history_path(data_dir: &PathBuf, tab_id: &str) -> PathBuf {
+    let safe: String = tab_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    data_dir
+        .join("psreadline-history")
+        .join(format!("{safe}.txt"))
+}
+
 fn write_init_script(data_dir: &PathBuf) -> Option<PathBuf> {
     let path = data_dir.join("shell").join("pwsh-init.ps1");
     if let Some(parent) = path.parent() {
@@ -812,7 +828,7 @@ fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<Event
     let size = size_from(frame);
     let cwd = field_str(frame, "cwd").to_string();
     let project_id = field_str(frame, "project_id").to_string();
-    let session_id = spawn_human_session(state, &project_id, &cwd, size, "", "")?;
+    let session_id = spawn_human_session(state, &project_id, &cwd, size, "", "", &[])?;
     Ok(vec![("session_id".into(), str_value(session_id))])
 }
 
@@ -821,13 +837,28 @@ fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<Event
 /// the tab (and its history linkage) continues across Core
 /// restarts. GUI-only; running tabs are refused. Other
 /// windows learn via the broadcast event.
+///
+/// While this Core still holds the ended session's VT state,
+/// its screen (scrollback included) is seeded into the new
+/// session above a separator line. That is memory-only: the
+/// output body is never persisted for human sessions, so
+/// after a Core restart there is no past screen to restore
+/// and the tab simply starts fresh.
 fn restart_human_tab(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
     let size = size_from(frame);
     let tab_id = field_str(frame, "tab_id").to_string();
-    let source = {
+    let (source, restore_lines) = {
         let mut state = state.lock().unwrap();
         state.touch();
-        restart_source(&state.ledger.records, &tab_id)?
+        let source = restart_source(&state.ledger.records, &tab_id)?;
+        // The ended session's live VT state stays in Core
+        // until the tab is closed; inherit its screen.
+        let restore_lines = state
+            .sessions
+            .get(&source.session_id)
+            .map(|live| live.lock().unwrap().vt.restore_lines())
+            .unwrap_or_default();
+        (source, restore_lines)
     };
     let session_id = spawn_human_session(
         state,
@@ -836,6 +867,7 @@ fn restart_human_tab(state: &SharedState, frame: &JsonObject) -> Result<EventFra
         size,
         &tab_id,
         &source.title,
+        &restore_lines,
     )?;
     {
         let mut state = state.lock().unwrap();
@@ -867,6 +899,7 @@ fn spawn_human_session(
     size: TerminalSize,
     tab_id: &str,
     title: &str,
+    restore_lines: &[String],
 ) -> Result<String, String> {
     let project_id = project_id.to_string();
     let cwd = cwd.to_string();
@@ -898,6 +931,15 @@ fn spawn_human_session(
         env.push((
             "TERMLINK_HISTORY_INBOX".to_string(),
             history_inbox_path(dir, &session_id)
+                .to_string_lossy()
+                .to_string(),
+        ));
+        // Per-tab PSReadLine (up-arrow) history, keyed by the
+        // stable tab id so a restarted tab keeps its own
+        // recall list instead of the machine-wide shared file.
+        env.push((
+            "TERMLINK_PSREADLINE_HISTORY".to_string(),
+            psreadline_history_path(dir, &tab_id)
                 .to_string_lossy()
                 .to_string(),
         ));
@@ -938,8 +980,12 @@ fn spawn_human_session(
         state.sessions.insert(
             session_id.clone(),
             Arc::new(Mutex::new({
-                let mut live =
-                    LiveSession::new(SessionKind::Human, VtState::new(size), "human", false);
+                let mut vt = VtState::new(size);
+                // Seed before the pump starts so the restored
+                // screen precedes the new shell's first output
+                // in both the VT state and snapshot sequence.
+                vt.seed_restored(restore_lines);
+                let mut live = LiveSession::new(SessionKind::Human, vt, "human", false);
                 live.human = Some(HumanSession { session, _job: job });
                 live
             })),
@@ -998,6 +1044,20 @@ fn ingest_history_inbox(state: &SharedState, session_id: &str) {
         return;
     };
     let filter = store.load_recording_filter();
+    // Attribution is Core's, not the inbox line's: the shell
+    // copies tab/project from its environment, which child
+    // processes inherit unchanged, so a nested shell or a
+    // stale environment could label a command with another
+    // tab. The ledger record for this session is authoritative.
+    let attribution = {
+        let state = state.lock().unwrap();
+        state
+            .ledger
+            .records
+            .iter()
+            .find(|record| record.session_id == session_id)
+            .map(|record| (tab_id_for(record), record.project_id.clone()))
+    };
     let mut shell_state: Option<bool> = None;
     for line in lines {
         let line = line.trim_end_matches('\r');
@@ -1009,7 +1069,11 @@ fn ingest_history_inbox(state: &SharedState, session_id: &str) {
             shell_state = Some(awaiting);
             continue;
         }
-        if let Some(record) = HistoryRecord::from_line(line) {
+        if let Some(mut record) = HistoryRecord::from_line(line) {
+            if let Some((tab_id, project_id)) = &attribution {
+                record.tab_id = tab_id.clone();
+                record.project_id = project_id.clone();
+            }
             if filter.should_record(&record.project_id, &record.command) {
                 let _ = store.append_history(&record);
             }

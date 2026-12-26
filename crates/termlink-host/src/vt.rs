@@ -400,6 +400,61 @@ impl VtState {
             .collect())
     }
 
+    /// Text lines of the screen a restarted tab should inherit:
+    /// scrollback plus visible screen, trailing blank lines
+    /// trimmed. While the alternate screen is active the cached
+    /// main screen wins, so a TUI that died mid-screen does not
+    /// replace the shell screen the user left. Attributes are
+    /// not carried (same limit as snapshot restore); this is
+    /// memory-only and never persisted.
+    pub fn restore_lines(&self) -> Vec<String> {
+        let bundle = self.snapshot();
+        let grid = match &bundle.main {
+            Some(main) if bundle.alt_screen => main,
+            _ => &bundle.current,
+        };
+        let mut lines: Vec<String> = grid
+            .lines
+            .iter()
+            .map(|line| {
+                line.text
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_control() && ch != '\t' {
+                            ' '
+                        } else {
+                            ch
+                        }
+                    })
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        if lines.len() > SNAPSHOT_HISTORY_LINES {
+            lines.drain(..lines.len() - SNAPSHOT_HISTORY_LINES);
+        }
+        lines
+    }
+
+    /// Seed a fresh session's screen with the previous
+    /// session's lines plus a separator, so a restarted tab
+    /// shows its past screen above the new prompt and the
+    /// restored part scrolls into scrollback (selectable and
+    /// copyable like ordinary output). No-op for empty lines.
+    pub fn seed_restored(&mut self, lines: &[String]) {
+        if lines.iter().all(|line| line.is_empty()) {
+            return;
+        }
+        let mut text = lines.join("\r\n");
+        text.push_str("\r\n── ここから再開（上の画面は前回セッションの復元）──\r\n");
+        self.feed("stdout", text.as_bytes());
+        let _ = self.drain_replies();
+    }
+
     pub fn grid_text(&self) -> String {
         let snapshot = capture_grid(&self.term, self.size);
         snapshot
@@ -642,6 +697,50 @@ mod tests {
         let bundle = vt.snapshot();
         let restored = SnapshotBundle::from_text(&bundle.to_text()).expect("parse");
         assert_eq!(restored, bundle);
+    }
+
+    #[test]
+    fn seed_restored_keeps_previous_screen_above_separator() {
+        let mut old = state();
+        for i in 0..15 {
+            old.feed("stdout", format!("line-{i}\r\n").as_bytes());
+        }
+        let lines = old.restore_lines();
+        assert!(lines.iter().any(|line| line.contains("line-0")));
+        assert!(lines.iter().any(|line| line.contains("line-14")));
+        assert!(lines.last().is_some_and(|line| !line.is_empty()));
+
+        let mut new = state();
+        new.seed_restored(&lines);
+        new.feed("stdout", b"PS C:\\> ");
+        let text = new.grid_text();
+        assert!(text.contains("ここから再開"), "{text}");
+        assert!(text.contains("PS C:"), "{text}");
+        // Restored lines survive in the snapshot history too.
+        let bundle = new.snapshot();
+        assert!(bundle
+            .current
+            .lines
+            .iter()
+            .any(|line| line.text.contains("line-0")));
+    }
+
+    #[test]
+    fn restore_lines_prefers_main_screen_over_alt() {
+        let mut vt = state();
+        vt.feed("stdout", b"shell-marker\r\n");
+        vt.feed("stdout", b"\x1b[?1049h\x1b[Htui-marker");
+        let lines = vt.restore_lines();
+        assert!(lines.iter().any(|line| line.contains("shell-marker")));
+        assert!(!lines.iter().any(|line| line.contains("tui-marker")));
+    }
+
+    #[test]
+    fn seed_restored_empty_is_noop() {
+        let mut vt = state();
+        vt.seed_restored(&[]);
+        vt.seed_restored(&[String::new(), String::new()]);
+        assert_eq!(vt.seq(), 0);
     }
 
     #[test]

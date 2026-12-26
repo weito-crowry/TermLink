@@ -169,24 +169,41 @@ fn tab_status_dot_color(dot: TabStatusDot, dark_mode: bool) -> egui::Color32 {
     }
 }
 
-/// Project selector label: a blue dot before the name when
-/// the project has a running tab (2026-12-26 request). The
-/// dot is its own layout section so only it is coloured;
-/// projects without a running tab keep the plain name (no
+/// Project selector dot, aggregated from the project's tab
+/// dots (2026-12-26 request): blue when any tab is running
+/// (blue), else green when any tab is awaiting input
+/// (green), else no dot. Error (red) tabs never colour the
+/// project dot, and blue wins over green.
+fn project_status_dot(dots: impl IntoIterator<Item = TabStatusDot>) -> TabStatusDot {
+    let mut awaiting = false;
+    for dot in dots {
+        match dot {
+            TabStatusDot::Running => return TabStatusDot::Running,
+            TabStatusDot::AwaitingInput => awaiting = true,
+            TabStatusDot::Error | TabStatusDot::None => {}
+        }
+    }
+    if awaiting {
+        TabStatusDot::AwaitingInput
+    } else {
+        TabStatusDot::None
+    }
+}
+
+/// Project selector label: the aggregated project dot (see
+/// `project_status_dot`) before the name. The dot is its
+/// own layout section so only it is coloured; projects
+/// without a blue or green tab keep the plain name (no
 /// placeholder, so the list does not gain a ragged indent
 /// beyond the dot itself).
-fn project_selector_label(
-    name: &str,
-    has_running_tab: bool,
-    dark_mode: bool,
-) -> egui::text::LayoutJob {
+fn project_selector_label(name: &str, dot: TabStatusDot, dark_mode: bool) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
-    if has_running_tab {
+    if dot != TabStatusDot::None {
         job.append(
             "● ",
             0.0,
             egui::TextFormat {
-                color: running_dot_color(dark_mode),
+                color: tab_status_dot_color(dot, dark_mode),
                 ..Default::default()
             },
         );
@@ -1482,7 +1499,7 @@ impl App {
         };
         let mut env = vec![
             ("TERMLINK_SESSION_ID".to_string(), session_id.clone()),
-            ("TERMLINK_TAB_ID".to_string(), tab_id),
+            ("TERMLINK_TAB_ID".to_string(), tab_id.clone()),
             ("TERMLINK_PROJECT_ID".to_string(), project_id.to_string()),
         ];
         let mut init_script = None;
@@ -1496,6 +1513,25 @@ impl App {
                 inbox.to_string_lossy().to_string(),
             ));
             history_inbox = Some(inbox);
+            // Per-tab PSReadLine (up-arrow) history, matching
+            // the Core path; keyed by the stable tab id.
+            let safe_tab: String = tab_id
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                        ch
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            env.push((
+                "TERMLINK_PSREADLINE_HISTORY".to_string(),
+                dir.join("psreadline-history")
+                    .join(format!("{safe_tab}.txt"))
+                    .to_string_lossy()
+                    .to_string(),
+            ));
             let script = dir.join("shell").join("pwsh-init.ps1");
             if let Some(parent) = script.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -1580,11 +1616,19 @@ impl App {
         } else {
             tab.tab_id.clone()
         };
-        let Some((session, session_id, history_inbox)) =
+        // Keep the ended session's screen (memory-only) so the
+        // restarted tab shows it above a separator, matching
+        // the Core path.
+        let restore_lines = match &self.projects[project_index].tabs[index].backend {
+            Backend::Local(session) => session.restore_lines(),
+            Backend::Remote(_) => Vec::new(),
+        };
+        let Some((mut session, session_id, history_inbox)) =
             self.spawn_local_session(cwd, &project_id, &tab_id)
         else {
             return;
         };
+        session.seed_restored(&restore_lines);
         let tab = &mut self.projects[project_index].tabs[index];
         tab.backend = Backend::Local(session);
         tab.tab_id = tab_id;
@@ -2772,6 +2816,26 @@ impl App {
         }
         self.history_open = true;
         self.refresh_history();
+    }
+
+    /// Relative age of a history record for the list label, so
+    /// commands from an earlier session of a restarted tab are
+    /// recognisable as old instead of looking foreign. Relative
+    /// wording avoids a timezone dependency.
+    fn history_age_label(ts_ms: i64, now_ms: i64) -> String {
+        let diff = (now_ms - ts_ms).max(0);
+        let minutes = diff / 60_000;
+        if minutes < 1 {
+            "たった今".into()
+        } else if minutes < 60 {
+            format!("{minutes}分前")
+        } else if minutes < 60 * 24 {
+            format!("{}時間前", minutes / 60)
+        } else if minutes < 60 * 24 * 30 {
+            format!("{}日前", minutes / (60 * 24))
+        } else {
+            format!("{}か月前", minutes / (60 * 24 * 30))
+        }
     }
 
     /// Every identifier a tab's history records may carry: the
@@ -4800,7 +4864,14 @@ impl App {
                             }
                             ui.horizontal(|ui| {
                                 ui.weak(format!(
-                                    "{} / {} / 終了コード {}",
+                                    "{} / {} / {} / 終了コード {}",
+                                    Self::history_age_label(
+                                        record.ts_ms,
+                                        std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_millis() as i64)
+                                            .unwrap_or(record.ts_ms),
+                                    ),
                                     project_names
                                         .get(&record.project_id)
                                         .cloned()
@@ -5036,7 +5107,7 @@ impl eframe::App for App {
                 let current_project = &self.projects[self.active_project];
                 let current = project_selector_label(
                     &current_project.name,
-                    current_project.tabs.iter().any(|tab| tab.running()),
+                    project_status_dot(current_project.tabs.iter().map(|tab| tab.status_dot())),
                     dark_mode,
                 );
                 let selector = egui::ComboBox::from_id_salt("project_selector")
@@ -5046,7 +5117,7 @@ impl eframe::App for App {
                             let project = &self.projects[index];
                             let label = project_selector_label(
                                 &project.name,
-                                project.tabs.iter().any(|tab| tab.running()),
+                                project_status_dot(project.tabs.iter().map(|tab| tab.status_dot())),
                                 dark_mode,
                             );
                             if ui
@@ -5699,6 +5770,21 @@ mod tests {
 
     fn keys(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn history_age_label_buckets() {
+        let now = 1_000_000_000_000;
+        assert_eq!(App::history_age_label(now, now), "たった今");
+        assert_eq!(App::history_age_label(now - 5 * 60_000, now), "5分前");
+        assert_eq!(App::history_age_label(now - 3 * 3_600_000, now), "3時間前");
+        assert_eq!(App::history_age_label(now - 4 * 86_400_000, now), "4日前");
+        assert_eq!(
+            App::history_age_label(now - 90 * 86_400_000, now),
+            "3か月前"
+        );
+        // Future timestamps clamp instead of going negative.
+        assert_eq!(App::history_age_label(now + 60_000, now), "たった今");
     }
 
     #[test]
@@ -6418,15 +6504,37 @@ mod tests {
     }
 
     #[test]
-    fn project_selector_label_dot_only_when_running() {
+    fn project_status_dot_aggregates_tab_dots() {
+        use TabStatusDot::*;
+        // Blue only, green only.
+        assert_eq!(project_status_dot([Running]), Running);
+        assert_eq!(project_status_dot([AwaitingInput]), AwaitingInput);
+        // Blue wins over green, in either order.
+        assert_eq!(project_status_dot([Running, AwaitingInput]), Running);
+        assert_eq!(project_status_dot([AwaitingInput, Running]), Running);
+        // Red never colours the project dot.
+        assert_eq!(project_status_dot([Error]), None);
+        assert_eq!(project_status_dot([Error, AwaitingInput]), AwaitingInput);
+        assert_eq!(project_status_dot([Error, Running]), Running);
+        // No blue or green tab: no dot.
+        assert_eq!(project_status_dot([None, None]), None);
+        assert_eq!(project_status_dot([]), None);
+    }
+
+    #[test]
+    fn project_selector_label_dot_follows_aggregated_state() {
         for dark_mode in [true, false] {
-            let running = project_selector_label("TermLink", true, dark_mode);
+            let running = project_selector_label("TermLink", TabStatusDot::Running, dark_mode);
             assert_eq!(running.text, "● TermLink");
             assert_eq!(
                 running.sections[0].format.color,
                 running_dot_color(dark_mode)
             );
-            let idle = project_selector_label("TermLink", false, dark_mode);
+            let awaiting =
+                project_selector_label("TermLink", TabStatusDot::AwaitingInput, dark_mode);
+            assert_eq!(awaiting.text, "● TermLink");
+            assert_eq!(awaiting.sections[0].format.color, accent_color(dark_mode));
+            let idle = project_selector_label("TermLink", TabStatusDot::None, dark_mode);
             assert_eq!(idle.text, "TermLink");
         }
     }

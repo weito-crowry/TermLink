@@ -408,6 +408,55 @@ impl Session {
         grid_lines(&self.term, self.size)
     }
 
+    /// Scrollback plus visible screen as text lines, trailing
+    /// blank lines trimmed: what a restarted tab inherits.
+    /// Memory-only; attributes are not carried.
+    pub fn restore_lines(&self) -> Vec<String> {
+        let grid = self.term.grid();
+        let history = grid.history_size() as i32;
+        let rows = grid.screen_lines() as i32;
+        let columns = grid.columns();
+        let mut lines = Vec::new();
+        for row in -history..rows {
+            let mut line = String::new();
+            for col in 0..columns {
+                let cell = &grid[Line(row)][Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                line.push(if cell.c.is_control() && cell.c != '\t' {
+                    ' '
+                } else {
+                    cell.c
+                });
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        if lines.len() > 2000 {
+            lines.drain(..lines.len() - 2000);
+        }
+        lines
+    }
+
+    /// Seed this fresh session's grid with the previous
+    /// session's lines plus a separator (local-fallback
+    /// restart). Call before the first pump so the restored
+    /// screen precedes the new shell's output.
+    pub fn seed_restored(&mut self, lines: &[String]) {
+        if lines.iter().all(|line| line.is_empty()) {
+            return;
+        }
+        let mut text = lines.join("\r\n");
+        text.push_str("\r\n── ここから再開（上の画面は前回セッションの復元）──\r\n");
+        self.processor.advance(&mut self.term, text.as_bytes());
+    }
+
     pub fn grid_text(&self) -> String {
         self.grid_lines().join("\n")
     }

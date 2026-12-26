@@ -20,6 +20,14 @@
 #   for every pipeline shape.
 # - Nothing is auto-executed on restore. Re-running history is
 #   always an explicit GUI action.
+# - Up-arrow history: PSReadLine's default history file is
+#   shared by every pwsh on the machine, so commands typed in
+#   other tabs (or outside TermLink entirely) would surface
+#   with the up arrow here, and this tab's commands would leak
+#   into the shared file. When TERMLINK_PSREADLINE_HISTORY is
+#   set, point PSReadLine at this tab's own history file
+#   instead and drop any shared history already loaded into
+#   memory. The shared file itself is never touched.
 # - Shell state: the prompt wrapper also appends a
 #   {"kind":"shell_state","state":"idle"} record and the
 #   history handler a "busy" one, so Core/GUI can show whether
@@ -59,6 +67,17 @@ function global:Write-TermLinkShellState {
 }
 
 try {
+    if ($env:TERMLINK_PSREADLINE_HISTORY) {
+        $historyDir = Split-Path -Parent $env:TERMLINK_PSREADLINE_HISTORY
+        if ($historyDir -and -not (Test-Path -LiteralPath $historyDir)) {
+            [void](New-Item -ItemType Directory -Path $historyDir -Force)
+        }
+        Set-PSReadLineOption -HistorySavePath $env:TERMLINK_PSREADLINE_HISTORY -HistorySaveStyle SaveIncrementally
+        # Drop shared history loaded before this script ran;
+        # ClearHistory only clears memory, not the file, and
+        # the per-tab file loads on the first prompt.
+        try { [Microsoft.PowerShell.PSConsoleReadLine]::ClearHistory() } catch { }
+    }
     Set-PSReadLineOption -AddToHistoryHandler {
         param($line)
         try {
