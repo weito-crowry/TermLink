@@ -364,6 +364,7 @@ mod tests {
             tty: false,
             title: String::new(),
             tab_id: String::new(),
+            awaiting_input: false,
         }
     }
 
@@ -389,6 +390,7 @@ mod tests {
             tty: false,
             title: String::new(),
             tab_id: tab_id.into(),
+            awaiting_input: false,
         }
     }
 

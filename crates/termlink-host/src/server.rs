@@ -268,6 +268,36 @@ fn session_event(session_id: &str, state: SessionState, exit_code: Option<i64>) 
     ]
 }
 
+/// Shell-integration prompt state for a human session: true
+/// while the shell sits at its prompt waiting for the next
+/// command, false while a command runs. Drives the GUI tab
+/// status dot (green = waiting for user input).
+fn shell_state_event(session_id: &str, awaiting_input: bool) -> EventFrame {
+    vec![
+        ("type".into(), str_value("event")),
+        ("event".into(), str_value("shell_state")),
+        ("session_id".into(), str_value(session_id.to_string())),
+        ("awaiting_input".into(), JsonValue::Bool(awaiting_input)),
+    ]
+}
+
+/// Parse one shell-integration inbox line as a shell-state
+/// report. Returns Some(awaiting_input) for
+/// `{"kind":"shell_state","state":"idle"|"busy"}` lines and
+/// None for history records and anything else, so the two
+/// record kinds sharing the inbox never mix.
+fn shell_state_from_line(line: &str) -> Option<bool> {
+    let object = termlink_core::json::decode_object(line).ok()?;
+    if object.get("kind").and_then(|v| v.as_str()) != Some("shell_state") {
+        return None;
+    }
+    match object.get("state").and_then(|v| v.as_str()) {
+        Some("idle") => Some(true),
+        Some("busy") => Some(false),
+        _ => None,
+    }
+}
+
 fn registered_event(record: &SessionRecord) -> EventFrame {
     vec![
         ("type".into(), str_value("event")),
@@ -903,6 +933,7 @@ fn spawn_human_session(
             tty: false,
             title: title.to_string(),
             tab_id,
+            awaiting_input: false,
         });
         state.sessions.insert(
             session_id.clone(),
@@ -967,15 +998,40 @@ fn ingest_history_inbox(state: &SharedState, session_id: &str) {
         return;
     };
     let filter = store.load_recording_filter();
+    let mut shell_state: Option<bool> = None;
     for line in lines {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(awaiting) = shell_state_from_line(line) {
+            // Last report in the batch wins.
+            shell_state = Some(awaiting);
             continue;
         }
         if let Some(record) = HistoryRecord::from_line(line) {
             if filter.should_record(&record.project_id, &record.command) {
                 let _ = store.append_history(&record);
             }
+        }
+    }
+    if let Some(awaiting) = shell_state {
+        let mut state = state.lock().unwrap();
+        let changed = match state.ledger.get_mut(session_id) {
+            Some(record)
+                if record.state == SessionState::Running && record.awaiting_input != awaiting =>
+            {
+                record.awaiting_input = awaiting;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            // Live state only: not saved to the ledger file on
+            // purpose (prompt/busy flips would rewrite it on
+            // every command). list_sessions serves the
+            // in-memory value; windows learn via broadcast.
+            state.broadcast(session_id, shell_state_event(session_id, awaiting));
         }
     }
 }
@@ -1354,6 +1410,7 @@ fn spawn_human_pump(state: SharedState, session_id: String) {
                         record.state = SessionState::Exited;
                         record.exit_code = Some(code);
                         record.finished_ms = now_ms();
+                        record.awaiting_input = false;
                     }
                 }
                 state.ledger.save();
@@ -1409,6 +1466,7 @@ fn register_codex_session(state: &SharedState, frame: &JsonObject) -> Result<Eve
         tty: matches!(frame.get("tty"), Some(JsonValue::Bool(true))),
         title: inherited_title,
         tab_id: String::new(),
+        awaiting_input: false,
     });
     let record = state
         .ledger
@@ -2250,5 +2308,25 @@ mod tests {
         assert_eq!(sanitized_display_name("a\tb\nc", "proj-a"), "abc");
         let long = "あ".repeat(100);
         assert_eq!(sanitized_display_name(&long, "proj-a").chars().count(), 64);
+    }
+    #[test]
+    fn shell_state_lines_parse_and_history_lines_do_not() {
+        assert_eq!(
+            shell_state_from_line(r#"{"kind":"shell_state","state":"idle","ts":1}"#),
+            Some(true)
+        );
+        assert_eq!(
+            shell_state_from_line(r#"{"kind":"shell_state","state":"busy","ts":1}"#),
+            Some(false)
+        );
+        assert_eq!(
+            shell_state_from_line(r#"{"kind":"history","command":"ls"}"#),
+            None
+        );
+        assert_eq!(shell_state_from_line("not json"), None);
+        assert_eq!(
+            shell_state_from_line(r#"{"kind":"shell_state","state":"?"}"#),
+            None
+        );
     }
 }

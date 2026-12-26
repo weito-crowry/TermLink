@@ -74,6 +74,12 @@ pub enum CoreEvent {
     LeaseConfirmRequired {
         session_id: String,
     },
+    /// Human shell prompt state from shell integration:
+    /// true while the shell waits at its prompt.
+    ShellState {
+        session_id: String,
+        awaiting_input: bool,
+    },
     CreateFailed {
         request_id: u64,
         error: String,
@@ -802,6 +808,10 @@ fn map_event(frame: &termlink_core::json::JsonObject) -> Option<CoreEvent> {
             // event only signals that they changed.
             held: Vec::new(),
             held_known: false,
+        }),
+        "shell_state" => Some(CoreEvent::ShellState {
+            session_id: field_str(frame, "session_id").to_string(),
+            awaiting_input: matches!(frame.get("awaiting_input"), Some(JsonValue::Bool(true))),
         }),
         "session_state" => Some(CoreEvent::State {
             session_id: field_str(frame, "session_id").to_string(),

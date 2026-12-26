@@ -98,6 +98,189 @@ fn error_color(dark_mode: bool) -> egui::Color32 {
     }
 }
 
+/// Running dot (blue), readable on both bar fills. The green
+/// waiting dot reuses `accent_color` and the red error dot
+/// `error_color`, so all three stay in the bar palette.
+fn running_dot_color(dark_mode: bool) -> egui::Color32 {
+    if dark_mode {
+        egui::Color32::from_rgb(0x5e, 0xb0, 0xff)
+    } else {
+        egui::Color32::from_rgb(0x0b, 0x4f, 0x9e)
+    }
+}
+
+/// Tab status dot shown before the tab title (2026-12-26
+/// request). Definitions, in priority order:
+///
+/// - `AwaitingInput` (green): the tab is running and is
+///   waiting for the user. Human tabs: shell integration
+///   reports the shell sitting at its prompt (prompt wrapper
+///   vs command-accept handler, so this is measured, not
+///   guessed from output). Codex tabs: held Codex input is
+///   waiting for the user's send/discard decision.
+/// - `Running` (blue): the session is running and not known
+///   to be waiting. A human tab whose shell integration has
+///   not reported yet, or a Codex execution with no held
+///   input, is blue even if the program happens to be
+///   blocked on stdin: there is no reliable signal for that,
+///   so it is never guessed green.
+/// - `Error` (red): the session ended in an error state:
+///   exited/interrupted with a non-zero exit code, or
+///   exited_unrecorded (Core died, exit code unknown).
+/// - `None`: ended normally (exit code 0 or unknown without
+///   an error state); the existing （終了） suffix still shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TabStatusDot {
+    Running,
+    AwaitingInput,
+    Error,
+    None,
+}
+
+fn tab_status_dot(
+    state: &str,
+    exit_code: Option<i64>,
+    awaiting_input: bool,
+    held_count: usize,
+) -> TabStatusDot {
+    if state == "running" {
+        if awaiting_input || held_count > 0 {
+            TabStatusDot::AwaitingInput
+        } else {
+            TabStatusDot::Running
+        }
+    } else if state == "exited_unrecorded" {
+        TabStatusDot::Error
+    } else if matches!(exit_code, Some(code) if code != 0) {
+        TabStatusDot::Error
+    } else {
+        TabStatusDot::None
+    }
+}
+
+fn tab_status_dot_color(dot: TabStatusDot, dark_mode: bool) -> egui::Color32 {
+    match dot {
+        TabStatusDot::Running => running_dot_color(dark_mode),
+        TabStatusDot::AwaitingInput => accent_color(dark_mode),
+        TabStatusDot::Error => error_color(dark_mode),
+        // Invisible placeholder keeps titles aligned whether
+        // or not a dot is shown.
+        TabStatusDot::None => egui::Color32::TRANSPARENT,
+    }
+}
+
+/// Project selector label: a blue dot before the name when
+/// the project has a running tab (2026-12-26 request). The
+/// dot is its own layout section so only it is coloured;
+/// projects without a running tab keep the plain name (no
+/// placeholder, so the list does not gain a ragged indent
+/// beyond the dot itself).
+fn project_selector_label(
+    name: &str,
+    has_running_tab: bool,
+    dark_mode: bool,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    if has_running_tab {
+        job.append(
+            "● ",
+            0.0,
+            egui::TextFormat {
+                color: running_dot_color(dark_mode),
+                ..Default::default()
+            },
+        );
+    }
+    job.append(
+        name,
+        0.0,
+        egui::TextFormat {
+            color: bar_text_color(dark_mode),
+            ..Default::default()
+        },
+    );
+    job
+}
+
+/// Parse one shell-integration inbox line as a shell-state
+/// report (local-fallback polling). Mirrors the Core-side
+/// parser in termlink-host server.rs.
+fn shell_state_from_inbox_line(line: &str) -> Option<bool> {
+    let object = termlink_core::json::decode_object(line).ok()?;
+    if object.get("kind").and_then(|v| v.as_str()) != Some("shell_state") {
+        return None;
+    }
+    match object.get("state").and_then(|v| v.as_str()) {
+        Some("idle") => Some(true),
+        Some("busy") => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether closing this tab needs a confirmation first
+/// (2026-12-26 request). Running tabs always confirm: a
+/// human tab's shell and its programs end, a Codex tab is
+/// only hidden in this window while execution continues.
+/// Ended tabs close immediately, as before.
+fn close_needs_confirmation(running: bool) -> bool {
+    running
+}
+
+/// Running-tab close confirmation. Returns the decision
+/// (None = still open) plus the button rects, so headless
+/// tests can click the real widgets. Cancel is the default:
+/// it takes focus when nothing is focused, and Enter/Escape
+/// cancel instead of confirming, so a stray Enter typed for
+/// the terminal cannot close a running tab. Only an explicit
+/// click on 閉じる confirms.
+fn show_close_confirm_dialog(
+    ctx: &egui::Context,
+    kind: TabKind,
+    title: &str,
+) -> (Option<bool>, egui::Rect, egui::Rect) {
+    let mut decision: Option<bool> = None;
+    if ctx
+        .input(|input| input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Escape))
+    {
+        decision = Some(false);
+    }
+    let mut cancel_rect = egui::Rect::NOTHING;
+    let mut close_rect = egui::Rect::NOTHING;
+    egui::Window::new("タブを閉じる確認")
+        .resizable(false)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            match kind {
+                TabKind::Human => {
+                    ui.label(format!(
+                        "「{title}」は実行中です。閉じるとシェルと実行中のプログラムが終了します。"
+                    ));
+                }
+                TabKind::Codex => {
+                    ui.label(format!(
+                        "「{title}」は実行中です。閉じても実行は止まらず、このウィンドウで非表示になります。"
+                    ));
+                }
+            }
+            ui.horizontal(|ui| {
+                let cancel = ui.button("キャンセル");
+                cancel_rect = cancel.rect;
+                if cancel.clicked() {
+                    decision = Some(false);
+                }
+                if !cancel.has_focus() && ctx.memory(|memory| memory.focused()).is_none() {
+                    cancel.request_focus();
+                }
+                let close = ui.button("閉じる");
+                close_rect = close.rect;
+                if close.clicked() {
+                    decision = Some(true);
+                }
+            });
+        });
+    (decision, cancel_rect, close_rect)
+}
+
 /// Human badge in the history window (light blue washed out on
 /// the light window fill).
 fn human_badge_color(dark_mode: bool) -> egui::Color32 {
@@ -421,6 +604,13 @@ struct Tab {
     held: Vec<HeldItem>,
     /// Shell-integration inbox for local-fallback tabs (M4).
     history_inbox: Option<PathBuf>,
+    /// Human shell waiting at its prompt (shell integration).
+    /// Remote tabs learn it from Core (record + broadcast);
+    /// local-fallback tabs poll their inbox file.
+    awaiting_input: bool,
+    /// Local inbox read cursor for shell-state polling.
+    inbox_offset: u64,
+    inbox_partial: String,
 }
 
 impl Tab {
@@ -446,6 +636,9 @@ impl Tab {
             interactive: false,
             held: Vec::new(),
             history_inbox: None,
+            awaiting_input: false,
+            inbox_offset: 0,
+            inbox_partial: String::new(),
         }
     }
 
@@ -479,11 +672,23 @@ impl Tab {
             interactive: false,
             held: Vec::new(),
             history_inbox: None,
+            awaiting_input: false,
+            inbox_offset: 0,
+            inbox_partial: String::new(),
         }
     }
 
     fn running(&self) -> bool {
         self.state == "running"
+    }
+
+    fn status_dot(&self) -> TabStatusDot {
+        tab_status_dot(
+            &self.state,
+            self.exit_code,
+            self.awaiting_input,
+            self.held.len(),
+        )
     }
 
     fn display_title(&self) -> String {
@@ -500,6 +705,46 @@ impl Tab {
             if !session.is_running() && self.state == "running" {
                 self.state = "exited".into();
                 self.exit_code = session.exit_code().map(|code| code as i64);
+                self.awaiting_input = false;
+            }
+        }
+    }
+
+    /// Local-fallback tabs have no Core to relay shell state,
+    /// so poll the shell-integration inbox directly for
+    /// shell_state records (same file history capture uses).
+    /// Remote tabs skip this: Core broadcasts the changes.
+    fn poll_local_shell_state(&mut self) {
+        if !matches!(self.backend, Backend::Local(_)) || !self.running() {
+            return;
+        }
+        let Some(path) = self.history_inbox.clone() else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        if (bytes.len() as u64) < self.inbox_offset {
+            self.inbox_offset = 0;
+            self.inbox_partial.clear();
+        }
+        if (bytes.len() as u64) == self.inbox_offset {
+            return;
+        }
+        let new_text = String::from_utf8_lossy(&bytes[self.inbox_offset as usize..]).to_string();
+        self.inbox_offset = bytes.len() as u64;
+        let mut text = std::mem::take(&mut self.inbox_partial);
+        text.push_str(&new_text);
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        self.inbox_partial = if text.ends_with('\n') {
+            lines.pop();
+            String::new()
+        } else {
+            lines.pop().unwrap_or("").to_string()
+        };
+        for line in lines {
+            if let Some(awaiting) = shell_state_from_inbox_line(line.trim_end_matches('\r')) {
+                self.awaiting_input = awaiting;
             }
         }
     }
@@ -750,6 +995,7 @@ struct UiInputBlock {
     interrupt_confirm: bool,
     lease_confirm: bool,
     paste_confirm: bool,
+    close_confirm: bool,
     about: bool,
 }
 
@@ -763,6 +1009,7 @@ impl UiInputBlock {
             || self.interrupt_confirm
             || self.lease_confirm
             || self.paste_confirm
+            || self.close_confirm
             || self.about
     }
 
@@ -781,6 +1028,7 @@ impl UiInputBlock {
             && !self.interrupt_confirm
             && !self.lease_confirm
             && !self.paste_confirm
+            && !self.close_confirm
             && !self.about
     }
 }
@@ -983,6 +1231,11 @@ struct App {
     /// disconnect and resent after reconnecting, so a rename
     /// made while Core is unreachable is not silently lost.
     pending_project_renames: Vec<(String, String, String)>,
+    /// Running-tab close waiting for confirmation:
+    /// (project id, tab identity key, kind, display title).
+    /// Identity, not position, so list refreshes between the
+    /// click and the decision cannot close the wrong tab.
+    pending_close: Option<(String, String, TabKind, String)>,
 }
 
 struct PendingCreate {
@@ -1062,6 +1315,7 @@ impl App {
             rename_tab: None,
             rename_project: None,
             pending_project_renames: Vec::new(),
+            pending_close: None,
         };
         // M7 settings: load (broken files fall back to defaults
         // with a notice), restore hidden tabs, apply the theme,
@@ -1340,6 +1594,9 @@ impl App {
         tab.session_id = Some(session_id);
         tab.state = "running".into();
         tab.exit_code = None;
+        tab.awaiting_input = false;
+        tab.inbox_offset = 0;
+        tab.inbox_partial.clear();
         tab.history_inbox = history_inbox;
         self.projects[project_index].active_tab = index;
         self.notice = Some("タブを再開しました".into());
@@ -1492,10 +1749,67 @@ impl App {
         }
     }
 
+    /// Entry point for every close gesture (x button, tab
+    /// context menu, file menu). Running tabs ask first
+    /// (2026-12-26 request); ended tabs close at once.
+    fn request_close_tab(&mut self, project_index: usize, index: usize) {
+        let Some(tab) = self
+            .projects
+            .get(project_index)
+            .and_then(|project| project.tabs.get(index))
+        else {
+            return;
+        };
+        if close_needs_confirmation(tab.running()) {
+            let project_id = self.projects[project_index].project_id.clone();
+            self.pending_close = Some((
+                project_id,
+                Self::tab_key(tab),
+                tab.kind,
+                tab.display_title(),
+            ));
+        } else {
+            self.close_tab_at(project_index, index);
+        }
+    }
+
     fn close_active_tab(&mut self) {
         let index = self.projects[self.active_project].active_tab;
         let project_index = self.active_project;
-        self.close_tab_at(project_index, index);
+        self.request_close_tab(project_index, index);
+    }
+
+    /// Resolve a confirmed close by identity. If the tab is
+    /// gone (closed in another window, list refreshed) or no
+    /// longer running, do nothing rather than closing
+    /// whatever now sits at the old position.
+    fn confirm_pending_close(&mut self) {
+        let Some((project_id, key, _kind, _title)) = self.pending_close.take() else {
+            return;
+        };
+        if let Some((project_index, index)) = Self::close_target(&self.projects, &project_id, &key)
+        {
+            self.close_tab_at(project_index, index);
+        }
+    }
+
+    fn close_target(projects: &[Project], project_id: &str, key: &str) -> Option<(usize, usize)> {
+        if key.is_empty() {
+            return None;
+        }
+        projects
+            .iter()
+            .enumerate()
+            .find_map(|(project_index, project)| {
+                if project.project_id != project_id {
+                    return None;
+                }
+                project
+                    .tabs
+                    .iter()
+                    .position(|tab| Self::tab_key(tab) == key)
+                    .map(|index| (project_index, index))
+            })
     }
 
     fn project_index_for(&mut self, project_id: &str, cwd: Option<&PathBuf>) -> usize {
@@ -1624,6 +1938,8 @@ impl App {
                             tab.cwd = Some(PathBuf::from(&record.cwd));
                         }
                         tab.lease_owner = record.lease_owner.clone();
+                        tab.awaiting_input =
+                            record.awaiting_input && record.state == SessionState::Running;
                     }
                 }
                 None => {
@@ -1648,6 +1964,8 @@ impl App {
                             tab.cwd = Some(PathBuf::from(&record.cwd));
                         }
                         tab.lease_owner = record.lease_owner.clone();
+                        tab.awaiting_input =
+                            record.awaiting_input && record.state == SessionState::Running;
                     }
                     // Automatic tabs never steal focus.
                     self.projects[project_index].tabs.push(tab);
@@ -1742,6 +2060,7 @@ impl App {
                         tab.session_id = Some(session_id.clone());
                         tab.state = "running".into();
                         tab.exit_code = None;
+                        tab.awaiting_input = false;
                         tab.command = command;
                         tab.rewritten_command = rewritten_command;
                         tab.tty = tty;
@@ -1801,8 +2120,21 @@ impl App {
             } => {
                 if let Some(tab) = self.find_tab_mut(&session_id) {
                     if tab.session_id.as_deref() == Some(session_id.as_str()) {
+                        if state != "running" {
+                            tab.awaiting_input = false;
+                        }
                         tab.state = state;
                         tab.exit_code = exit_code;
+                    }
+                }
+            }
+            CoreEvent::ShellState {
+                session_id,
+                awaiting_input,
+            } => {
+                if let Some(tab) = self.find_tab_mut(&session_id) {
+                    if tab.session_id.as_deref() == Some(session_id.as_str()) && tab.running() {
+                        tab.awaiting_input = awaiting_input;
                     }
                 }
             }
@@ -1965,6 +2297,7 @@ impl App {
                             tab.session_id = Some(session_id.clone());
                             tab.state = "running".into();
                             tab.exit_code = None;
+                            tab.awaiting_input = false;
                             tab.title = title.clone();
                             if !cwd.is_empty() {
                                 tab.cwd = Some(PathBuf::from(&cwd));
@@ -2961,6 +3294,7 @@ impl App {
             interrupt_confirm: self.pending_interrupt.is_some(),
             lease_confirm: self.pending_lease_confirm.is_some(),
             paste_confirm: self.pending_paste.is_some(),
+            close_confirm: self.pending_close.is_some(),
             about: self.show_about,
         }
     }
@@ -3960,6 +4294,13 @@ impl App {
             self.hook_window(ctx);
         }
 
+        if let Some((_project_id, _key, kind, title)) = self.pending_close.clone() {
+            match show_close_confirm_dialog(ctx, kind, &title).0 {
+                Some(true) => self.confirm_pending_close(),
+                Some(false) => self.pending_close = None,
+                None => {}
+            }
+        }
         if let Some(session_id) = self.pending_interrupt.clone() {
             let mut decision: Option<bool> = None;
             egui::Window::new("実行の中断確認")
@@ -4660,6 +5001,7 @@ impl eframe::App for App {
         for project in &mut self.projects {
             for tab in &mut project.tabs {
                 tab.pump();
+                tab.poll_local_shell_state();
             }
         }
         release_terminal_keyboard_focus(&ctx, self.ui_input_block());
@@ -4690,14 +5032,25 @@ impl eframe::App for App {
             style_bar(ui);
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
-                let current = self.projects[self.active_project].name.clone();
+                let dark_mode = ui.visuals().dark_mode;
+                let current_project = &self.projects[self.active_project];
+                let current = project_selector_label(
+                    &current_project.name,
+                    current_project.tabs.iter().any(|tab| tab.running()),
+                    dark_mode,
+                );
                 let selector = egui::ComboBox::from_id_salt("project_selector")
                     .selected_text(current)
                     .show_ui(ui, |ui| {
                         for index in 0..self.projects.len() {
-                            let name = self.projects[index].name.clone();
+                            let project = &self.projects[index];
+                            let label = project_selector_label(
+                                &project.name,
+                                project.tabs.iter().any(|tab| tab.running()),
+                                dark_mode,
+                            );
                             if ui
-                                .selectable_label(self.active_project == index, name)
+                                .selectable_label(self.active_project == index, label)
                                 .clicked()
                             {
                                 self.active_project = index;
@@ -4736,14 +5089,16 @@ impl eframe::App for App {
                     } else {
                         tab.display_title()
                     };
-                    if tab.kind == TabKind::Codex {
-                        let color = if tab.running() {
-                            accent_color(ui.visuals().dark_mode)
-                        } else {
-                            muted_dot_color(ui.visuals().dark_mode)
-                        };
-                        ui.colored_label(color, "●");
-                    }
+                    // Status dot before the title for every
+                    // tab kind (2026-12-26 request): blue
+                    // running, green waiting for the user, red
+                    // error, invisible placeholder when ended
+                    // normally so titles stay aligned and the
+                    // dot is never the part that truncates.
+                    ui.colored_label(
+                        tab_status_dot_color(tab.status_dot(), ui.visuals().dark_mode),
+                        "●",
+                    );
                     let response = ui.selectable_label(project.active_tab == index, title);
                     if response.clicked() {
                         project.active_tab = index;
@@ -4759,6 +5114,10 @@ impl eframe::App for App {
                         }
                         if can_restart && ui.button("このタブで再開").clicked() {
                             restart_tab = Some(index);
+                            ui.close();
+                        }
+                        if ui.button("タブを閉じる").clicked() {
+                            close_tab = Some(index);
                             ui.close();
                         }
                     });
@@ -4801,7 +5160,7 @@ impl eframe::App for App {
         }
         if let Some(index) = close_tab {
             let project_index = self.active_project;
-            self.close_tab_at(project_index, index);
+            self.request_close_tab(project_index, index);
         }
         if let Some(index) = rename_tab {
             let project_index = self.active_project;
@@ -5665,6 +6024,7 @@ mod tests {
             );
             for (name, color) in [
                 ("accent", accent_color(dark_mode)),
+                ("running dot", running_dot_color(dark_mode)),
                 ("muted dot", muted_dot_color(dark_mode)),
                 ("error", error_color(dark_mode)),
                 ("human badge", human_badge_color(dark_mode)),
@@ -5743,6 +6103,10 @@ mod tests {
             },
             UiInputBlock {
                 paste_confirm: true,
+                ..Default::default()
+            },
+            UiInputBlock {
+                close_confirm: true,
                 ..Default::default()
             },
             UiInputBlock {
@@ -6008,5 +6372,164 @@ mod tests {
         // An unfocused window showing the same tab must not
         // fight the focused window over the grid size.
         assert!(!should_resize_active_tab(false, false));
+    }
+    #[test]
+    fn tab_status_dot_definitions() {
+        // Running, no waiting signal: blue. This includes a
+        // human tab whose shell integration has not reported
+        // yet; stdin blocking is never guessed green.
+        assert_eq!(
+            tab_status_dot("running", None, false, 0),
+            TabStatusDot::Running
+        );
+        // Shell at its prompt, or held Codex input waiting
+        // for a decision: green, and it wins over blue.
+        assert_eq!(
+            tab_status_dot("running", None, true, 0),
+            TabStatusDot::AwaitingInput
+        );
+        assert_eq!(
+            tab_status_dot("running", None, false, 2),
+            TabStatusDot::AwaitingInput
+        );
+        // Error endings: red. Normal endings: no dot.
+        assert_eq!(
+            tab_status_dot("exited", Some(1), false, 0),
+            TabStatusDot::Error
+        );
+        assert_eq!(
+            tab_status_dot("interrupted", Some(130), false, 0),
+            TabStatusDot::Error
+        );
+        assert_eq!(
+            tab_status_dot("exited_unrecorded", None, true, 1),
+            TabStatusDot::Error
+        );
+        assert_eq!(
+            tab_status_dot("exited", Some(0), false, 0),
+            TabStatusDot::None
+        );
+        assert_eq!(tab_status_dot("exited", None, false, 0), TabStatusDot::None);
+        // A stale awaiting flag never turns an ended tab green.
+        assert_eq!(
+            tab_status_dot("exited", Some(0), true, 0),
+            TabStatusDot::None
+        );
+    }
+
+    #[test]
+    fn project_selector_label_dot_only_when_running() {
+        for dark_mode in [true, false] {
+            let running = project_selector_label("TermLink", true, dark_mode);
+            assert_eq!(running.text, "● TermLink");
+            assert_eq!(
+                running.sections[0].format.color,
+                running_dot_color(dark_mode)
+            );
+            let idle = project_selector_label("TermLink", false, dark_mode);
+            assert_eq!(idle.text, "TermLink");
+        }
+    }
+
+    #[test]
+    fn shell_state_inbox_lines_parse() {
+        assert_eq!(
+            shell_state_from_inbox_line(r#"{"kind":"shell_state","state":"idle","ts":1}"#),
+            Some(true)
+        );
+        assert_eq!(
+            shell_state_from_inbox_line(r#"{"kind":"shell_state","state":"busy","ts":1}"#),
+            Some(false)
+        );
+        // History records sharing the inbox are not shell state.
+        assert_eq!(
+            shell_state_from_inbox_line(r#"{"kind":"history","command":"ls"}"#),
+            None
+        );
+        assert_eq!(shell_state_from_inbox_line("not json"), None);
+    }
+
+    #[test]
+    fn close_confirmation_only_for_running_tabs() {
+        assert!(close_needs_confirmation(true));
+        assert!(!close_needs_confirmation(false));
+        // Confirmed close resolves by identity, not position.
+        let projects = vec![
+            test_project("A", "proj-a", &["human:a"]),
+            test_project("B", "proj-b", &["human:b", "human:c"]),
+        ];
+        assert_eq!(
+            App::close_target(&projects, "proj-b", "human:c"),
+            Some((1, 1))
+        );
+        assert_eq!(App::close_target(&projects, "proj-b", "human:a"), None);
+        assert_eq!(App::close_target(&projects, "proj-b", ""), None);
+        assert_eq!(App::close_target(&projects, "proj-x", "human:c"), None);
+    }
+
+    #[test]
+    fn close_confirm_dialog_cancel_is_default() {
+        // Headless real-widget test: Enter/Escape cancel, the
+        // cancel button cancels, only clicking 閉じる confirms.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let mut time = 0.0_f64;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut result = (None, egui::Rect::NOTHING, egui::Rect::NOTHING);
+            let output = ctx.run_ui(input, |ui| {
+                result = show_close_confirm_dialog(ui.ctx(), TabKind::Human, "pwsh");
+            });
+            output.drop_without_applying_deltas();
+            result
+        };
+        let key = |key: egui::Key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }]
+        };
+        let click =
+            |frame: &mut dyn FnMut(Vec<egui::Event>) -> (Option<bool>, egui::Rect, egui::Rect),
+             pos: egui::Pos2| {
+                frame(vec![egui::Event::PointerMoved(pos)]);
+                frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                }]);
+                frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }])
+                .0
+            };
+
+        let (decision, cancel_rect, close_rect) = frame(Vec::new());
+        assert_eq!(decision, None);
+        assert!(cancel_rect.width() > 0.0 && close_rect.width() > 0.0);
+        // Enter cancels (never confirms), Escape cancels.
+        assert_eq!(frame(key(egui::Key::Enter)).0, Some(false));
+        assert_eq!(frame(key(egui::Key::Escape)).0, Some(false));
+        // Typing for the terminal does not decide anything.
+        assert_eq!(frame(vec![egui::Event::Text("ls\r".into())]).0, None);
+        // Buttons: cancel cancels, close confirms.
+        assert_eq!(click(&mut frame, cancel_rect.center()), Some(false));
+        assert_eq!(click(&mut frame, close_rect.center()), Some(true));
     }
 }

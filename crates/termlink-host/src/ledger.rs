@@ -105,6 +105,14 @@ pub struct SessionRecord {
     /// records written before tab restart existed (and on Codex
     /// records, whose tab id derives from project/thread).
     pub tab_id: String,
+    /// Human shell is sitting at its prompt waiting for the
+    /// next command, as reported by shell integration
+    /// (prompt wrapper vs command-accept handler). Live
+    /// state only: Core updates it in memory and broadcasts
+    /// changes; a persisted true is meaningless after a Core
+    /// restart because running records restore as
+    /// exited_unrecorded. Always false for Codex records.
+    pub awaiting_input: bool,
 }
 
 impl SessionRecord {
@@ -137,6 +145,7 @@ impl SessionRecord {
             ("tty", JsonValue::Bool(self.tty)),
             ("title", JsonValue::Str(self.title.clone())),
             ("tab_id", JsonValue::Str(self.tab_id.clone())),
+            ("awaiting_input", JsonValue::Bool(self.awaiting_input)),
         ])
     }
 
@@ -172,6 +181,7 @@ impl SessionRecord {
             tty: matches!(object.get("tty"), Some(JsonValue::Bool(true))),
             title: get_str("title"),
             tab_id: get_str("tab_id"),
+            awaiting_input: matches!(object.get("awaiting_input"), Some(JsonValue::Bool(true))),
         })
     }
 }
@@ -286,6 +296,7 @@ mod tests {
             tty: true,
             title: "作業タブ".into(),
             tab_id: "human:s-1".into(),
+            awaiting_input: true,
         }
     }
 

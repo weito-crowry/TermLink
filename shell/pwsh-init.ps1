@@ -20,6 +20,12 @@
 #   for every pipeline shape.
 # - Nothing is auto-executed on restore. Re-running history is
 #   always an explicit GUI action.
+# - Shell state: the prompt wrapper also appends a
+#   {"kind":"shell_state","state":"idle"} record and the
+#   history handler a "busy" one, so Core/GUI can show whether
+#   this tab is waiting for input or running a command (tab
+#   status dot). These records share the inbox file; ingest
+#   separates them from history by kind.
 #
 # If the inbox variable is absent the script does nothing, so
 # dot-sourcing it outside TermLink is harmless.
@@ -28,6 +34,29 @@ if (-not $env:TERMLINK_HISTORY_INBOX) { return }
 if ($global:TermLinkHistoryInstalled) { return }
 $global:TermLinkHistoryInstalled = $true
 $global:TermLinkPendingHistory = $null
+
+function global:Write-TermLinkShellState {
+    param([string]$State)
+    try {
+        if (-not $env:TERMLINK_HISTORY_INBOX) { return }
+        $record = [ordered]@{
+            kind  = 'shell_state'
+            state = $State
+            ts    = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        }
+        $line = $record | ConvertTo-Json -Compress
+        $dir = Split-Path -Parent $env:TERMLINK_HISTORY_INBOX
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+            [void](New-Item -ItemType Directory -Path $dir -Force)
+        }
+        [IO.File]::AppendAllText(
+            $env:TERMLINK_HISTORY_INBOX,
+            $line + "`n",
+            [Text.UTF8Encoding]::new($false))
+    } catch {
+        # Shell state must never break the shell.
+    }
+}
 
 try {
     Set-PSReadLineOption -AddToHistoryHandler {
@@ -40,6 +69,7 @@ try {
                     ts         = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
                 }
                 $global:LASTEXITCODE = $null
+                Write-TermLinkShellState 'busy'
             }
         } catch {
             # History capture must never break the shell.
@@ -92,6 +122,7 @@ function global:prompt {
     } catch {
         # Never let history capture break the prompt.
     }
+    Write-TermLinkShellState 'idle'
     if ($global:TermLinkOriginalPrompt) {
         & $global:TermLinkOriginalPrompt
     } else {

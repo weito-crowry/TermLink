@@ -1785,6 +1785,7 @@ mod tests {
             } else {
                 String::new()
             },
+            awaiting_input: false,
         }
     }
 
