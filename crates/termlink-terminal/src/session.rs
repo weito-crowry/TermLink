@@ -64,6 +64,15 @@ pub struct SessionConfig {
     pub cwd: Option<PathBuf>,
     /// Extra environment variables for the shell.
     pub env: Vec<(String, String)>,
+    /// Restored per-tab environment diff (2026-12-26):
+    /// variables to set on top of the parent environment,
+    /// empty values included, and variables to remove so
+    /// they start undefined. Applied before `env`, so
+    /// TermLink's own variables always win. Only the
+    /// restarting tab's own diff is passed; a new tab or
+    /// another project never sees it.
+    pub restore_env: Vec<(String, String)>,
+    pub remove_env: Vec<String>,
     /// Shell integration script dot-sourced at spawn (M4
     /// history capture). Loaded only inside this session; the
     /// user's profile is never modified.
@@ -89,10 +98,26 @@ pub struct SessionConfig {
 fn apply_environment(
     cmd: &mut CommandBuilder,
     parent: Vec<(OsString, OsString)>,
+    remove: &[String],
+    restore: &[(String, String)],
     explicit: &[(String, String)],
 ) {
     cmd.env_clear();
     for (key, value) in parent {
+        // A restored removal deletes the variable outright:
+        // undefined, not empty. Matching is case-insensitive
+        // (Windows environment names are), and per-drive
+        // hidden variables (`=C:`) are never removal targets
+        // because the diff only carries ordinary names.
+        if remove
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&key.to_string_lossy()))
+        {
+            continue;
+        }
+        cmd.env(key, value);
+    }
+    for (key, value) in restore {
         cmd.env(key, value);
     }
     for (key, value) in explicit {
@@ -156,7 +181,13 @@ impl Session {
         }
         let mut explicit = vec![("TERM".to_string(), "xterm-256color".to_string())];
         explicit.extend(config.env.iter().cloned());
-        apply_environment(&mut cmd, parent_environment(), &explicit);
+        apply_environment(
+            &mut cmd,
+            parent_environment(),
+            &config.remove_env,
+            &config.restore_env,
+            &explicit,
+        );
         let child = pair
             .slave
             .spawn_command(cmd)
@@ -597,16 +628,33 @@ mod tests {
     }
 
     fn built_command(parent: Vec<(&str, &str)>, explicit: Vec<(&str, &str)>) -> CommandBuilder {
+        built_command_restore(parent, Vec::new(), Vec::new(), explicit)
+    }
+
+    fn built_command_restore(
+        parent: Vec<(&str, &str)>,
+        remove: Vec<&str>,
+        restore: Vec<(&str, &str)>,
+        explicit: Vec<(&str, &str)>,
+    ) -> CommandBuilder {
         let mut cmd = CommandBuilder::new("pwsh.exe");
         let parent = parent
             .into_iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value)))
             .collect();
+        let remove = remove
+            .into_iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        let restore = restore
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<Vec<_>>();
         let explicit = explicit
             .into_iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect::<Vec<_>>();
-        apply_environment(&mut cmd, parent, &explicit);
+        apply_environment(&mut cmd, parent, &remove, &restore, &explicit);
         cmd
     }
 
@@ -661,5 +709,42 @@ mod tests {
             .filter(|(key, _)| key.eq_ignore_ascii_case("TERMLINK_ENV_TEST_OVERRIDE"))
             .count();
         assert_eq!(matches, 1);
+    }
+    #[test]
+    fn environment_restore_diff_applies_three_states() {
+        // Tab restart restore: a removed variable starts
+        // undefined (not empty), an emptied one starts empty,
+        // added/changed take the recorded value, and
+        // TermLink's explicit variables still win over the
+        // restored diff. Name matching is case-insensitive.
+        let cmd = built_command_restore(
+            vec![
+                ("TL_REMOVED", "parent"),
+                ("TL_EMPTIED", "parent"),
+                ("TL_CHANGED", "parent"),
+                ("TL_KEPT", "parent"),
+                ("Termlink_Tab_Id", "parent"),
+            ],
+            vec!["tl_removed"],
+            vec![
+                ("TL_EMPTIED", ""),
+                ("TL_CHANGED", "restored"),
+                ("TL_ADDED", "new"),
+                ("TERMLINK_TAB_ID", "restored-should-lose"),
+            ],
+            vec![("TERMLINK_TAB_ID", "human:tab")],
+        );
+        assert!(cmd.get_env("TL_REMOVED").is_none());
+        assert_eq!(cmd.get_env("TL_EMPTIED"), Some(std::ffi::OsStr::new("")));
+        assert_eq!(
+            cmd.get_env("TL_CHANGED"),
+            Some(std::ffi::OsStr::new("restored"))
+        );
+        assert_eq!(cmd.get_env("TL_ADDED"), Some(std::ffi::OsStr::new("new")));
+        assert_eq!(cmd.get_env("TL_KEPT"), Some(std::ffi::OsStr::new("parent")));
+        assert_eq!(
+            cmd.get_env("TERMLINK_TAB_ID"),
+            Some(std::ffi::OsStr::new("human:tab"))
+        );
     }
 }

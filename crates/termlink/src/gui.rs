@@ -25,8 +25,9 @@ use termlink_terminal::{
 
 use termlink_core::settings::{load_settings, merge_settings, save_settings};
 use termlink_core::{
-    filter_history_by_tab_ids, search_history, AppSettings, DataStore, HistoryRecord,
-    RecordingFilter,
+    delete_tab_restore, filter_history_by_tab_ids, load_tab_restore, resolve_restore_cwd,
+    safe_tab_file_stem, save_tab_restore, search_history, tab_restore_path, AppSettings, DataStore,
+    EnvChangeKind, HistoryRecord, RecordingFilter, TabRestoreState, SECRET_ENV_PATTERNS,
 };
 
 use termlink_proxy::registration::{check, register, unregister, RegistrationOptions};
@@ -296,6 +297,141 @@ fn show_close_confirm_dialog(
             });
         });
     (decision, cancel_rect, close_rect)
+}
+
+/// Notice text for a tab restart, naming the fallback when
+/// the recorded working directory could not be used. A
+/// restart never silently starts in a different folder than
+/// the record said (2026-12-26 request).
+fn restart_notice(fell_back: bool, recorded_cwd: &str, actual_cwd: &str) -> String {
+    if !fell_back {
+        return "タブを再開しました".into();
+    }
+    let actual = if actual_cwd.is_empty() {
+        "既定のフォルダ".to_string()
+    } else {
+        actual_cwd.to_string()
+    };
+    if recorded_cwd.is_empty() {
+        format!("作業フォルダの記録がないため、{actual} で再開しました")
+    } else {
+        format!(
+            "記録された作業フォルダ「{recorded_cwd}」が見つからないため、{actual} で再開しました"
+        )
+    }
+}
+
+/// Environment-diff view state for one human tab: the
+/// recorded working directory and the environment diff
+/// against the session-start parent environment, as last
+/// reported at a prompt. `state` is None while a Core
+/// answer is in flight or when no record exists yet.
+struct EnvDiffView {
+    tab_id: String,
+    title: String,
+    state: Option<TabRestoreState>,
+    loading: bool,
+}
+
+/// Environment-diff dialog (2026-12-26 request): current
+/// working directory plus added/changed/removed variables
+/// with values. Secret-looking variables show name and
+/// state with the value replaced by （除外） — the same
+/// exclusion that keeps their values out of the record.
+/// Returns (close requested, close-button rect) so headless
+/// tests can click the real widget. Escape and the close
+/// button close it; Enter does not, so a stray Enter typed
+/// for the terminal cannot dismiss it unnoticed. While it
+/// is open it is part of UiInputBlock, so no input leaks to
+/// the terminal behind it.
+fn show_env_diff_dialog(ctx: &egui::Context, view: &EnvDiffView) -> (bool, egui::Rect) {
+    let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    let mut close_rect = egui::Rect::NOTHING;
+    let mut open = true;
+    egui::Window::new(format!("環境変数の差分 — {}", view.title))
+        .collapsible(false)
+        .resizable(true)
+        .default_width(640.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            if view.loading {
+                ui.label("読み込み中…");
+            } else if let Some(state) = &view.state {
+                if state.cwd.is_empty() {
+                    ui.label("作業フォルダ: （記録なし）");
+                } else {
+                    ui.label(format!("作業フォルダ: {}", state.cwd));
+                }
+                ui.separator();
+                if state.entries.is_empty() && state.excluded.is_empty() {
+                    ui.label("差分なし（親環境から変更されていません）");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(400.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("env_diff_grid")
+                                .num_columns(3)
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.strong("状態");
+                                    ui.strong("名前");
+                                    ui.strong("値");
+                                    ui.end_row();
+                                    for entry in &state.entries {
+                                        ui.label(entry.kind.label());
+                                        ui.monospace(&entry.name);
+                                        match (&entry.kind, &entry.value) {
+                                            (EnvChangeKind::Removed, _) => {
+                                                ui.label("—");
+                                            }
+                                            (_, Some(value)) if value.is_empty() => {
+                                                ui.label("（空文字列）");
+                                            }
+                                            (_, Some(value)) => {
+                                                ui.monospace(value);
+                                            }
+                                            (_, None) => {
+                                                ui.label("—");
+                                            }
+                                        }
+                                        ui.end_row();
+                                    }
+                                    for entry in &state.excluded {
+                                        ui.label(entry.kind.label());
+                                        ui.monospace(&entry.name);
+                                        ui.label("（除外）");
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+                if state.omitted > 0 {
+                    ui.colored_label(
+                        warning_color(ui),
+                        format!(
+                            "サイズ上限のため {} 件は記録されていません（再開時も復元されません）",
+                            state.omitted
+                        ),
+                    );
+                }
+                ui.label(
+                    "秘密らしい名前の変数は値を記録・表示しません。再開時はこの差分が親環境へ適用されます。",
+                );
+            } else {
+                ui.label(
+                    "記録がありません。プロンプトが表示された時点で作業フォルダと差分が記録されます。",
+                );
+            }
+            let button = ui.button("閉じる");
+            close_rect = button.rect;
+            if button.clicked() {
+                close = true;
+            }
+        });
+    if !open {
+        close = true;
+    }
+    (close, close_rect)
 }
 
 /// Human badge in the history window (light blue washed out on
@@ -628,6 +764,10 @@ struct Tab {
     /// Local inbox read cursor for shell-state polling.
     inbox_offset: u64,
     inbox_partial: String,
+    /// Latest restore state reported by a local-fallback
+    /// shell (working directory + environment diff). Remote
+    /// tabs keep theirs in Core; the diff view fetches it.
+    restore_state: Option<TabRestoreState>,
 }
 
 impl Tab {
@@ -656,6 +796,7 @@ impl Tab {
             awaiting_input: false,
             inbox_offset: 0,
             inbox_partial: String::new(),
+            restore_state: None,
         }
     }
 
@@ -692,6 +833,7 @@ impl Tab {
             awaiting_input: false,
             inbox_offset: 0,
             inbox_partial: String::new(),
+            restore_state: None,
         }
     }
 
@@ -728,25 +870,32 @@ impl Tab {
     }
 
     /// Local-fallback tabs have no Core to relay shell state,
-    /// so poll the shell-integration inbox directly for
-    /// shell_state records (same file history capture uses).
-    /// Remote tabs skip this: Core broadcasts the changes.
-    fn poll_local_shell_state(&mut self) {
-        if !matches!(self.backend, Backend::Local(_)) || !self.running() {
-            return;
+    /// so poll the shell-integration inbox directly (same
+    /// file history capture uses): shell_state records drive
+    /// the status dot and shell_env records carry the tab's
+    /// restore state (working directory + environment diff).
+    /// Remote tabs skip this: Core broadcasts state and
+    /// persists the restore record. Returns the newest
+    /// restore state seen, for the caller to persist.
+    /// Polling continues after the shell ends so a final
+    /// prompt report is not lost, but a stale idle report
+    /// must not turn an ended tab's dot green again.
+    fn poll_local_shell_state(&mut self) -> Option<TabRestoreState> {
+        if !matches!(self.backend, Backend::Local(_)) {
+            return None;
         }
-        let Some(path) = self.history_inbox.clone() else {
-            return;
-        };
-        let Ok(bytes) = std::fs::read(&path) else {
-            return;
-        };
-        if (bytes.len() as u64) < self.inbox_offset {
+        let path = self.history_inbox.clone()?;
+        let len = std::fs::metadata(&path).ok()?.len();
+        if len < self.inbox_offset {
             self.inbox_offset = 0;
             self.inbox_partial.clear();
         }
-        if (bytes.len() as u64) == self.inbox_offset {
-            return;
+        if len == self.inbox_offset {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        if (bytes.len() as u64) <= self.inbox_offset {
+            return None;
         }
         let new_text = String::from_utf8_lossy(&bytes[self.inbox_offset as usize..]).to_string();
         self.inbox_offset = bytes.len() as u64;
@@ -759,11 +908,20 @@ impl Tab {
         } else {
             lines.pop().unwrap_or("").to_string()
         };
+        let mut restore = None;
         for line in lines {
-            if let Some(awaiting) = shell_state_from_inbox_line(line.trim_end_matches('\r')) {
-                self.awaiting_input = awaiting;
+            let line = line.trim_end_matches('\r');
+            if self.running() {
+                if let Some(awaiting) = shell_state_from_inbox_line(line) {
+                    self.awaiting_input = awaiting;
+                }
+            }
+            if let Some(state) = TabRestoreState::from_inbox_line(line) {
+                self.restore_state = Some(state.clone());
+                restore = Some(state);
             }
         }
+        restore
     }
 
     fn write_str(&mut self, text: &str) {
@@ -1014,6 +1172,7 @@ struct UiInputBlock {
     paste_confirm: bool,
     close_confirm: bool,
     about: bool,
+    env_diff: bool,
 }
 
 impl UiInputBlock {
@@ -1028,6 +1187,7 @@ impl UiInputBlock {
             || self.paste_confirm
             || self.close_confirm
             || self.about
+            || self.env_diff
     }
 
     /// Modal surfaces block terminal mouse input too; the
@@ -1047,6 +1207,7 @@ impl UiInputBlock {
             && !self.paste_confirm
             && !self.close_confirm
             && !self.about
+            && !self.env_diff
     }
 }
 
@@ -1253,6 +1414,8 @@ struct App {
     /// Identity, not position, so list refreshes between the
     /// click and the decision cannot close the wrong tab.
     pending_close: Option<(String, String, TabKind, String)>,
+    /// Environment-diff dialog for one human tab, when open.
+    env_diff: Option<EnvDiffView>,
 }
 
 struct PendingCreate {
@@ -1333,6 +1496,7 @@ impl App {
             rename_project: None,
             pending_project_renames: Vec::new(),
             pending_close: None,
+            env_diff: None,
         };
         // M7 settings: load (broken files fall back to defaults
         // with a notice), restore hidden tabs, apply the theme,
@@ -1482,12 +1646,16 @@ impl App {
 
     /// Spawn a local-fallback shell session. `tab_id` is the
     /// stable tab identity recorded in history; empty derives
-    /// it from the new session id.
+    /// it from the new session id. `restore_state` is the
+    /// restarting tab's own recorded diff (None for a new
+    /// tab, so diffs never leak between tabs), matching the
+    /// Core path.
     fn spawn_local_session(
         &mut self,
         cwd: Option<PathBuf>,
         project_id: &str,
         tab_id: &str,
+        restore_state: Option<&TabRestoreState>,
     ) -> Option<(Session, String, Option<PathBuf>)> {
         let ctx = self.ctx.clone();
         self.local_counter += 1;
@@ -1501,6 +1669,10 @@ impl App {
             ("TERMLINK_SESSION_ID".to_string(), session_id.clone()),
             ("TERMLINK_TAB_ID".to_string(), tab_id.clone()),
             ("TERMLINK_PROJECT_ID".to_string(), project_id.to_string()),
+            (
+                "TERMLINK_ENV_SECRET_PATTERNS".to_string(),
+                SECRET_ENV_PATTERNS.join(","),
+            ),
         ];
         let mut init_script = None;
         let mut history_inbox = None;
@@ -1515,22 +1687,16 @@ impl App {
             history_inbox = Some(inbox);
             // Per-tab PSReadLine (up-arrow) history, matching
             // the Core path; keyed by the stable tab id.
-            let safe_tab: String = tab_id
-                .chars()
-                .map(|ch| {
-                    if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                        ch
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
             env.push((
                 "TERMLINK_PSREADLINE_HISTORY".to_string(),
                 dir.join("psreadline-history")
-                    .join(format!("{safe_tab}.txt"))
+                    .join(format!("{}.txt", safe_tab_file_stem(&tab_id)))
                     .to_string_lossy()
                     .to_string(),
+            ));
+            env.push((
+                "TERMLINK_RESTORE_STATE".to_string(),
+                tab_restore_path(dir, &tab_id).to_string_lossy().to_string(),
             ));
             let script = dir.join("shell").join("pwsh-init.ps1");
             if let Some(parent) = script.parent() {
@@ -1540,9 +1706,14 @@ impl App {
                 init_script = Some(script);
             }
         }
+        let (restore_env, remove_env) = restore_state
+            .map(|restore| restore.restore_lists())
+            .unwrap_or_default();
         let config = SessionConfig {
             cwd,
             env,
+            restore_env,
+            remove_env,
             init_script,
         };
         match Session::spawn(self.last_terminal_size, &config, move || {
@@ -1558,7 +1729,7 @@ impl App {
 
     fn spawn_local_tab(&mut self, cwd: Option<PathBuf>, project_id: &str) -> Option<Tab> {
         let (session, session_id, history_inbox) =
-            self.spawn_local_session(cwd.clone(), project_id, "")?;
+            self.spawn_local_session(cwd.clone(), project_id, "", None)?;
         let mut tab = Tab::local(String::new(), session, cwd);
         tab.project_id = project_id.to_string();
         tab.tab_id = format!("human:{session_id}");
@@ -1605,9 +1776,12 @@ impl App {
             }
             return;
         }
-        // Local fallback: respawn under the same tab identity.
-        let cwd = tab.cwd.clone();
+        // Local fallback: respawn under the same tab identity,
+        // recovering the recorded working directory and
+        // environment diff exactly like the Core path.
+        let tab_cwd = tab.cwd.clone();
         let project_id = self.projects[project_index].project_id.clone();
+        let project_cwd = self.projects[project_index].cwd.clone();
         let tab_id = if tab.tab_id.is_empty() {
             tab.session_id
                 .as_deref()
@@ -1616,6 +1790,37 @@ impl App {
         } else {
             tab.tab_id.clone()
         };
+        // Final inbox ingest before reading the record, so
+        // the last prompt report is not lost.
+        if let Some(state) = self.projects[project_index].tabs[index].poll_local_shell_state() {
+            if let Some(dir) = &self.data_dir {
+                let _ = save_tab_restore(dir, &tab_id, &state);
+            }
+        }
+        let restore_state = self
+            .data_dir
+            .as_ref()
+            .and_then(|dir| load_tab_restore(dir, &tab_id))
+            .or_else(|| {
+                self.projects[project_index].tabs[index]
+                    .restore_state
+                    .clone()
+            });
+        let recorded_cwd = restore_state
+            .as_ref()
+            .map(|restore| restore.cwd.clone())
+            .unwrap_or_default();
+        let fallback = project_cwd
+            .as_ref()
+            .or(tab_cwd.as_ref())
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let resolution = resolve_restore_cwd(&recorded_cwd, &fallback);
+        let cwd = resolution.cwd.clone();
+        let actual_cwd = cwd
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_default();
         // Keep the ended session's screen (memory-only) so the
         // restarted tab shows it above a separator, matching
         // the Core path.
@@ -1624,7 +1829,7 @@ impl App {
             Backend::Remote(_) => Vec::new(),
         };
         let Some((mut session, session_id, history_inbox)) =
-            self.spawn_local_session(cwd, &project_id, &tab_id)
+            self.spawn_local_session(cwd.clone(), &project_id, &tab_id, restore_state.as_ref())
         else {
             return;
         };
@@ -1642,8 +1847,79 @@ impl App {
         tab.inbox_offset = 0;
         tab.inbox_partial.clear();
         tab.history_inbox = history_inbox;
+        tab.cwd = cwd;
         self.projects[project_index].active_tab = index;
-        self.notice = Some("タブを再開しました".into());
+        self.notice = Some(restart_notice(
+            resolution.fell_back,
+            &recorded_cwd,
+            &actual_cwd,
+        ));
+    }
+
+    /// Open the environment-diff view for a human tab. Local
+    /// tabs answer from their latest inbox report (persisted
+    /// record as backup); remote tabs ask Core, which
+    /// ingests the inbox first so the view is current as of
+    /// the last prompt. Codex tabs have no shell diff.
+    fn open_env_diff(&mut self, project_index: usize, index: usize) {
+        let Some(tab) = self
+            .projects
+            .get(project_index)
+            .and_then(|project| project.tabs.get(index))
+        else {
+            return;
+        };
+        if tab.kind != TabKind::Human {
+            return;
+        }
+        let tab_id = tab.tab_id.clone();
+        let title = tab.display_title();
+        let session_id = tab.session_id.clone().unwrap_or_default();
+        let is_local = matches!(tab.backend, Backend::Local(_));
+        if is_local {
+            if let Some(state) = self.projects[project_index].tabs[index].poll_local_shell_state() {
+                if let Some(dir) = &self.data_dir {
+                    let _ = save_tab_restore(dir, &tab_id, &state);
+                }
+            }
+            let state = self.projects[project_index].tabs[index]
+                .restore_state
+                .clone()
+                .or_else(|| {
+                    self.data_dir
+                        .as_ref()
+                        .and_then(|dir| load_tab_restore(dir, &tab_id))
+                });
+            self.env_diff = Some(EnvDiffView {
+                tab_id,
+                title,
+                state,
+                loading: false,
+            });
+            return;
+        }
+        self.env_diff = Some(EnvDiffView {
+            tab_id: tab_id.clone(),
+            title,
+            state: None,
+            loading: true,
+        });
+        let sent = self.core.as_ref().is_some_and(|core| {
+            core.commands
+                .send(CoreCommand::GetTabEnv { tab_id, session_id })
+                .is_ok()
+        });
+        if !sent {
+            // Core unreachable: fall back to the record file
+            // this machine shares with Core.
+            if let Some(view) = &mut self.env_diff {
+                view.loading = false;
+                view.state = self
+                    .data_dir
+                    .as_ref()
+                    .and_then(|dir| load_tab_restore(dir, &view.tab_id));
+            }
+        }
     }
 
     fn add_project_local(&mut self) {
@@ -1774,6 +2050,15 @@ impl App {
         }
         match tab.kind {
             TabKind::Human => {
+                // The restore record belongs to the tab:
+                // closing forgets it (Core does the same on
+                // close_session; deleting here also covers
+                // local tabs and a Core that is unreachable).
+                if !tab.tab_id.is_empty() {
+                    if let Some(dir) = &self.data_dir {
+                        delete_tab_restore(dir, &tab.tab_id);
+                    }
+                }
                 // Remote human tab: closing ends the Core-owned
                 // shell. Local tab drop already killed it.
                 if let (Some(commands), Some(session_id)) = (&tab.commands, &tab.session_id) {
@@ -2330,6 +2615,8 @@ impl App {
                 session_id,
                 title,
                 cwd,
+                cwd_fallback,
+                recorded_cwd,
             } => {
                 let mut snapshot = None;
                 for project in &mut self.projects {
@@ -2352,11 +2639,27 @@ impl App {
                 }
                 if let Some(session_id) = snapshot {
                     self.request_snapshot(&session_id);
-                    self.notice = Some("タブを再開しました".into());
+                    self.notice = Some(restart_notice(cwd_fallback, &recorded_cwd, &cwd));
                 } else if let Some(core) = &self.core {
                     // Tab not in this window yet: refresh the list
                     // so it appears with the new session.
                     let _ = core.commands.send(CoreCommand::RefreshList);
+                }
+            }
+            CoreEvent::TabEnv {
+                tab_id,
+                found,
+                restore_jsonl,
+            } => {
+                if let Some(view) = &mut self.env_diff {
+                    if view.tab_id == tab_id {
+                        view.loading = false;
+                        view.state = if found {
+                            TabRestoreState::from_text(&restore_jsonl)
+                        } else {
+                            None
+                        };
+                    }
                 }
             }
             CoreEvent::TabRenamed { tab_id, title } => {
@@ -3360,6 +3663,7 @@ impl App {
             paste_confirm: self.pending_paste.is_some(),
             close_confirm: self.pending_close.is_some(),
             about: self.show_about,
+            env_diff: self.env_diff.is_some(),
         }
     }
 
@@ -4351,6 +4655,11 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(view) = &self.env_diff {
+            if show_env_diff_dialog(ctx, view).0 {
+                self.env_diff = None;
+            }
+        }
         if self.history_open {
             self.history_window(ctx);
         }
@@ -5069,10 +5378,20 @@ impl eframe::App for App {
             self.first_frame_ms = Some(self.started.elapsed().as_secs_f64() * 1000.0);
         }
         self.poll_core_events();
+        let mut restore_reports: Vec<(String, TabRestoreState)> = Vec::new();
         for project in &mut self.projects {
             for tab in &mut project.tabs {
                 tab.pump();
-                tab.poll_local_shell_state();
+                if let Some(state) = tab.poll_local_shell_state() {
+                    if !tab.tab_id.is_empty() {
+                        restore_reports.push((tab.tab_id.clone(), state));
+                    }
+                }
+            }
+        }
+        if let Some(dir) = &self.data_dir {
+            for (tab_id, state) in &restore_reports {
+                let _ = save_tab_restore(dir, tab_id, state);
             }
         }
         release_terminal_keyboard_focus(&ctx, self.ui_input_block());
@@ -5093,6 +5412,7 @@ impl eframe::App for App {
         let mut rename_tab: Option<usize> = None;
         let mut rename_project = false;
         let mut restart_tab: Option<usize> = None;
+        let mut env_diff_tab: Option<usize> = None;
         let mut add_tab = false;
         let mut handover = false;
         // The tab bar was drawn directly on the dark root
@@ -5178,9 +5498,14 @@ impl eframe::App for App {
                         rename_tab = Some(index);
                     }
                     let can_restart = Self::tab_can_restart(tab.kind, tab.running());
+                    let is_human = tab.kind == TabKind::Human;
                     response.context_menu(|ui| {
                         if ui.button("名前を変更").clicked() {
                             rename_tab = Some(index);
+                            ui.close();
+                        }
+                        if is_human && ui.button("環境変数の差分").clicked() {
+                            env_diff_tab = Some(index);
                             ui.close();
                         }
                         if can_restart && ui.button("このタブで再開").clicked() {
@@ -5244,6 +5569,10 @@ impl eframe::App for App {
         if let Some(index) = restart_tab {
             let project_index = self.active_project;
             self.restart_tab_at(project_index, index);
+        }
+        if let Some(index) = env_diff_tab {
+            let project_index = self.active_project;
+            self.open_env_diff(project_index, index);
         }
         ui.separator();
         self.codex_control_bar(ui);
@@ -6199,6 +6528,10 @@ mod tests {
                 about: true,
                 ..Default::default()
             },
+            UiInputBlock {
+                env_diff: true,
+                ..Default::default()
+            },
         ] {
             assert!(block.blocks_terminal_keyboard());
         }
@@ -6639,5 +6972,138 @@ mod tests {
         // Buttons: cancel cancels, close confirms.
         assert_eq!(click(&mut frame, cancel_rect.center()), Some(false));
         assert_eq!(click(&mut frame, close_rect.center()), Some(true));
+    }
+    #[test]
+    fn restart_notice_names_the_fallback() {
+        assert_eq!(
+            restart_notice(false, "C:\\gone", "C:\\root"),
+            "タブを再開しました"
+        );
+        let gone = restart_notice(true, "C:\\gone", "C:\\root");
+        assert!(
+            gone.contains("C:\\gone") && gone.contains("C:\\root"),
+            "{gone}"
+        );
+        let unrecorded = restart_notice(true, "", "C:\\root");
+        assert!(unrecorded.contains("記録がない"), "{unrecorded}");
+    }
+
+    #[test]
+    fn env_diff_dialog_renders_and_closes() {
+        // Headless real-widget test (2026-12-26): the dialog
+        // renders cwd, added/changed/removed rows, an empty
+        // value and an excluded secret row, and closes via
+        // its button and Escape but not Enter or typing.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let view = EnvDiffView {
+            tab_id: "human:a".into(),
+            title: "pwsh".into(),
+            loading: false,
+            state: Some(TabRestoreState {
+                cwd: "C:\\work\\sub".into(),
+                entries: vec![
+                    termlink_core::EnvDiffEntry {
+                        name: "ADDED".into(),
+                        kind: EnvChangeKind::Added,
+                        value: Some("v".into()),
+                    },
+                    termlink_core::EnvDiffEntry {
+                        name: "EMPTIED".into(),
+                        kind: EnvChangeKind::Changed,
+                        value: Some(String::new()),
+                    },
+                    termlink_core::EnvDiffEntry {
+                        name: "REMOVED".into(),
+                        kind: EnvChangeKind::Removed,
+                        value: None,
+                    },
+                ],
+                excluded: vec![termlink_core::ExcludedEnvEntry {
+                    name: "MY_TOKEN".into(),
+                    kind: EnvChangeKind::Changed,
+                }],
+                omitted: 0,
+                updated_ms: 0,
+            }),
+        };
+        let mut time = 0.0_f64;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut result = (false, egui::Rect::NOTHING);
+            let output = ctx.run_ui(input, |ui| {
+                result = show_env_diff_dialog(ui.ctx(), &view);
+            });
+            output.drop_without_applying_deltas();
+            result
+        };
+        let key = |key: egui::Key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }]
+        };
+        let (close, close_rect) = frame(Vec::new());
+        assert!(!close);
+        assert!(close_rect.width() > 0.0 && close_rect.height() > 0.0);
+        // Enter and terminal typing do not close it; Escape does.
+        assert!(!frame(key(egui::Key::Enter)).0);
+        assert!(!frame(vec![egui::Event::Text("ls\r".into())]).0);
+        assert!(frame(key(egui::Key::Escape)).0);
+        // The close button closes it.
+        frame(vec![egui::Event::PointerMoved(close_rect.center())]);
+        frame(vec![egui::Event::PointerButton {
+            pos: close_rect.center(),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        let (close, _) = frame(vec![egui::Event::PointerButton {
+            pos: close_rect.center(),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        assert!(close);
+
+        // No-diff and no-record states render too.
+        for state in [
+            Some(TabRestoreState {
+                cwd: "C:\\work".into(),
+                ..Default::default()
+            }),
+            None,
+        ] {
+            let view = EnvDiffView {
+                tab_id: "human:a".into(),
+                title: "pwsh".into(),
+                loading: false,
+                state,
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                time: Some(99.0),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let _ = show_env_diff_dialog(ui.ctx(), &view);
+            });
+            output.drop_without_applying_deltas();
+        }
     }
 }

@@ -34,6 +34,28 @@
 #   this tab is waiting for input or running a command (tab
 #   status dot). These records share the inbox file; ingest
 #   separates them from history by kind.
+# - Tab restore state (2026-12-26): at load, the current
+#   environment is snapshotted as this session's baseline.
+#   That snapshot is the parent environment plus any diff
+#   restored for this tab (named by TERMLINK_RESTORE_STATE)
+#   plus profile changes, so the restored entries are folded
+#   back out of the baseline: an "added" entry means the
+#   parent did not have the variable, a "changed"/"removed"
+#   entry means the parent had it with a value this script
+#   does not need to know. At each prompt the current
+#   environment is diffed against the baseline (undefined /
+#   empty / defined kept distinct, names case-insensitive)
+#   and, when it or the working directory changed, one
+#   {"kind":"shell_env",...} record is appended to the
+#   inbox. Core/GUI persists it per stable tab id and a
+#   restarted tab starts in the recorded directory with the
+#   diff applied over the then-current parent environment.
+#   Secret-looking names (TERMLINK_ENV_SECRET_PATTERNS,
+#   supplied by the spawner from the same list the recorder
+#   uses) are reported by name and change kind only; their
+#   values never leave this process. TERM and TERMLINK_*
+#   are TermLink's own and never part of the diff. Oversized
+#   entries are omitted and counted, never truncated.
 #
 # If the inbox variable is absent the script does nothing, so
 # dot-sourcing it outside TermLink is harmless.
@@ -65,6 +87,189 @@ function global:Write-TermLinkShellState {
         # Shell state must never break the shell.
     }
 }
+
+$global:TermLinkEnvBaseline = $null
+$global:TermLinkLastEnvReport = $null
+$global:TermLinkLastCwd = ''
+
+function global:Test-TermLinkSecretEnvName {
+    param([string]$FoldedName)
+    foreach ($pattern in $global:TermLinkSecretEnvPatterns) {
+        if ($pattern -and $FoldedName.Contains($pattern)) { return $true }
+    }
+    return $false
+}
+
+function global:Get-TermLinkEnvSnapshot {
+    # Folded name -> @{ Name; Value }. TERM and TERMLINK_*
+    # are TermLink's own spawn settings, never diff entries.
+    $snapshot = @{}
+    $variables = [Environment]::GetEnvironmentVariables()
+    foreach ($key in $variables.Keys) {
+        $name = [string]$key
+        if ($name -ieq 'TERM' -or $name.StartsWith('TERMLINK_', [StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        $snapshot[$name.ToUpperInvariant()] = @{
+            Name  = $name
+            Value = [string]$variables[$key]
+        }
+    }
+    return $snapshot
+}
+
+function global:Initialize-TermLinkEnvBaseline {
+    try {
+        $patterns = $env:TERMLINK_ENV_SECRET_PATTERNS
+        if ($patterns) {
+            $global:TermLinkSecretEnvPatterns = @(
+                $patterns.Split(',') | ForEach-Object { $_.Trim().ToUpperInvariant() } |
+                    Where-Object { $_ }
+            )
+        } else {
+            # Fallback for a spawner that does not pass the
+            # list; keep in sync with SECRET_ENV_PATTERNS in
+            # termlink-core tab_restore.rs.
+            $global:TermLinkSecretEnvPatterns = @(
+                'TOKEN', 'SECRET', 'PASSWORD', 'PASSWD', 'KEY', 'AUTH',
+                'CREDENTIAL', 'PRIVATE', 'BEARER', 'SESSION', 'COOKIE', 'API_KEY'
+            )
+        }
+        $baseline = @{}
+        $snapshot = Get-TermLinkEnvSnapshot
+        foreach ($folded in $snapshot.Keys) {
+            $baseline[$folded] = @{
+                Name    = $snapshot[$folded].Name
+                Value   = $snapshot[$folded].Value
+                Unknown = $false
+            }
+        }
+        # Fold the restored diff back out (see header): the
+        # baseline is the parent environment, so a restored
+        # variable keeps showing as a diff and is recorded
+        # again for the next restart instead of vanishing.
+        $restorePath = $env:TERMLINK_RESTORE_STATE
+        if ($restorePath -and (Test-Path -LiteralPath $restorePath)) {
+            foreach ($line in [IO.File]::ReadAllLines($restorePath)) {
+                if (-not $line.Trim()) { continue }
+                try { $entry = $line | ConvertFrom-Json } catch { continue }
+                if ($entry.kind -ne 'env' -or -not $entry.name) { continue }
+                $folded = ([string]$entry.name).ToUpperInvariant()
+                if ($entry.state -eq 'added') {
+                    $baseline.Remove($folded)
+                } elseif ($entry.state -eq 'changed' -or $entry.state -eq 'removed') {
+                    $baseline[$folded] = @{
+                        Name    = [string]$entry.name
+                        Value   = $null
+                        Unknown = $true
+                    }
+                }
+            }
+        }
+        $global:TermLinkEnvBaseline = $baseline
+        $location = Get-Location
+        if ($location.Provider.Name -eq 'FileSystem') {
+            $global:TermLinkLastCwd = $location.Path
+        }
+    } catch {
+        # Restore reporting must never break the shell; a
+        # missing baseline simply disables it.
+        $global:TermLinkEnvBaseline = $null
+    }
+}
+
+function global:Write-TermLinkEnvState {
+    try {
+        if (-not $env:TERMLINK_HISTORY_INBOX) { return }
+        if ($null -eq $global:TermLinkEnvBaseline) { return }
+        $location = Get-Location
+        if ($location.Provider.Name -eq 'FileSystem') {
+            $global:TermLinkLastCwd = $location.Path
+        }
+        $baseline = $global:TermLinkEnvBaseline
+        $current = Get-TermLinkEnvSnapshot
+        $changes = [Collections.Generic.List[object]]::new()
+        foreach ($folded in $current.Keys) {
+            $entry = $current[$folded]
+            if (-not $baseline.ContainsKey($folded)) {
+                $changes.Add(@{ Name = $entry.Name; State = 'added'; Value = $entry.Value })
+            } elseif ($baseline[$folded].Unknown) {
+                # Parent had it with an unknown value (restored
+                # changed/removed): still present means it
+                # still differs from the parent.
+                $changes.Add(@{ Name = $entry.Name; State = 'changed'; Value = $entry.Value })
+            } elseif ($entry.Value -cne $baseline[$folded].Value) {
+                $changes.Add(@{ Name = $entry.Name; State = 'changed'; Value = $entry.Value })
+            }
+        }
+        foreach ($folded in $baseline.Keys) {
+            if (-not $current.ContainsKey($folded)) {
+                $changes.Add(@{
+                    Name  = $baseline[$folded].Name
+                    State = 'removed'
+                    Value = $null
+                })
+            }
+        }
+        $sorted = @($changes | Sort-Object { $_.Name.ToUpperInvariant() })
+        $entryLines = [Collections.Generic.List[string]]::new()
+        $excludedLines = [Collections.Generic.List[string]]::new()
+        $omitted = 0
+        $totalBytes = 0
+        foreach ($change in $sorted) {
+            if (Test-TermLinkSecretEnvName $change.Name.ToUpperInvariant()) {
+                # Name and kind only; the value stays in this
+                # process.
+                if ($excludedLines.Count -ge 512) { $omitted++; continue }
+                $excludedLines.Add(([ordered]@{
+                    name  = $change.Name
+                    state = $change.State
+                } | ConvertTo-Json -Compress))
+                continue
+            }
+            $valueBytes = 0
+            if ($null -ne $change.Value) {
+                $valueBytes = [Text.Encoding]::UTF8.GetByteCount([string]$change.Value)
+            }
+            $size = [Text.Encoding]::UTF8.GetByteCount($change.Name) + $valueBytes
+            if ($valueBytes -gt 32768 -or $entryLines.Count -ge 512 -or
+                ($totalBytes + $size) -gt 131072) {
+                $omitted++
+                continue
+            }
+            $totalBytes += $size
+            $record = [ordered]@{ name = $change.Name; state = $change.State }
+            if ($change.State -ne 'removed') { $record.value = [string]$change.Value }
+            $entryLines.Add(($record | ConvertTo-Json -Compress))
+        }
+        $entriesText = $entryLines -join "`n"
+        $excludedText = $excludedLines -join "`n"
+        $reportKey = "$($global:TermLinkLastCwd)`n$entriesText`n$excludedText`n$omitted"
+        if ($reportKey -ceq $global:TermLinkLastEnvReport) { return }
+        $global:TermLinkLastEnvReport = $reportKey
+        $record = [ordered]@{
+            kind     = 'shell_env'
+            cwd      = [string]$global:TermLinkLastCwd
+            entries  = $entriesText
+            excluded = $excludedText
+            omitted  = $omitted
+            ts       = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        }
+        $line = $record | ConvertTo-Json -Compress
+        $dir = Split-Path -Parent $env:TERMLINK_HISTORY_INBOX
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+            [void](New-Item -ItemType Directory -Path $dir -Force)
+        }
+        [IO.File]::AppendAllText(
+            $env:TERMLINK_HISTORY_INBOX,
+            $line + "`n",
+            [Text.UTF8Encoding]::new($false))
+    } catch {
+        # Restore reporting must never break the prompt.
+    }
+}
+
+Initialize-TermLinkEnvBaseline
 
 try {
     if ($env:TERMLINK_PSREADLINE_HISTORY) {
@@ -141,6 +346,7 @@ function global:prompt {
     } catch {
         # Never let history capture break the prompt.
     }
+    Write-TermLinkEnvState
     Write-TermLinkShellState 'idle'
     if ($global:TermLinkOriginalPrompt) {
         & $global:TermLinkOriginalPrompt

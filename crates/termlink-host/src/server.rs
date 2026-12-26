@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 use termlink_core::json::{base64_decode, base64_encode, encode_object, JsonObject, JsonValue};
 use termlink_core::settings::settings_path;
 use termlink_core::{
-    filter_history_by_tab_ids, load_settings, search_history, AppSettings, DataStore, HistoryRecord,
+    delete_tab_restore, filter_history_by_tab_ids, load_settings, load_tab_restore,
+    resolve_restore_cwd, safe_tab_file_stem, save_tab_restore, search_history, tab_restore_path,
+    AppSettings, DataStore, HistoryRecord, TabRestoreState, SECRET_ENV_PATTERNS,
 };
 use termlink_terminal::{Session, SessionConfig, TerminalSize};
 
@@ -697,6 +699,7 @@ fn dispatch(
         }
         "create_human_session" => create_human_session(state, frame),
         "restart_human_tab" => restart_human_tab(state, frame),
+        "get_tab_env" => get_tab_env(state, frame),
         "register_codex_session" => register_codex_session(state, frame),
         "append_chunk" => append_chunk(state, frame),
         "finish_session" => finish_session(state, frame),
@@ -798,19 +801,9 @@ fn history_inbox_path(data_dir: &PathBuf, session_id: &str) -> PathBuf {
 }
 
 fn psreadline_history_path(data_dir: &PathBuf, tab_id: &str) -> PathBuf {
-    let safe: String = tab_id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
     data_dir
         .join("psreadline-history")
-        .join(format!("{safe}.txt"))
+        .join(format!("{}.txt", safe_tab_file_stem(tab_id)))
 }
 
 fn write_init_script(data_dir: &PathBuf) -> Option<PathBuf> {
@@ -828,8 +821,8 @@ fn create_human_session(state: &SharedState, frame: &JsonObject) -> Result<Event
     let size = size_from(frame);
     let cwd = field_str(frame, "cwd").to_string();
     let project_id = field_str(frame, "project_id").to_string();
-    let session_id = spawn_human_session(state, &project_id, &cwd, size, "", "", &[])?;
-    Ok(vec![("session_id".into(), str_value(session_id))])
+    let spawned = spawn_human_session(state, &project_id, &cwd, &cwd, size, "", "", &[], None)?;
+    Ok(vec![("session_id".into(), str_value(spawned.session_id))])
 }
 
 /// Restart an ended human tab: a new shell session under the
@@ -860,49 +853,143 @@ fn restart_human_tab(state: &SharedState, frame: &JsonObject) -> Result<EventFra
             .unwrap_or_default();
         (source, restore_lines)
     };
-    let session_id = spawn_human_session(
+    // Pick up the ended shell's last prompt report before
+    // reading the restore record, so a cd/env change made
+    // just before exit is not lost to ingest timing. The
+    // record itself is persisted per tab, so this also works
+    // when the previous Core is gone: then the record on disk
+    // is simply read as-is.
+    ingest_history_inbox(state, &source.session_id);
+    let data_dir = state.lock().unwrap().data_dir.clone();
+    let restore_state = data_dir
+        .as_ref()
+        .and_then(|dir| load_tab_restore(dir, &tab_id));
+    let recorded_cwd = restore_state
+        .as_ref()
+        .map(|restore| restore.cwd.clone())
+        .unwrap_or_default();
+    // Fallback is the project root when Core knows it, else
+    // the directory the tab was created in. A recorded
+    // directory that no longer exists (or no record at all)
+    // falls back explicitly and the GUI says so; a restart
+    // never silently starts somewhere else.
+    let project_root = project_root_cwd(state, &source.project_id);
+    let fallback = if project_root.is_empty() {
+        source.cwd.clone()
+    } else {
+        project_root
+    };
+    let resolution = resolve_restore_cwd(&recorded_cwd, &fallback);
+    let start_cwd = resolution
+        .cwd
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let spawned = spawn_human_session(
         state,
         &source.project_id,
+        &start_cwd,
+        // The ledger keeps the tab's creation directory: it
+        // is the fallback for the next restart, so it must
+        // not drift to wherever this restart started.
         &source.cwd,
         size,
         &tab_id,
         &source.title,
         &restore_lines,
+        restore_state.as_ref(),
     )?;
     {
         let mut state = state.lock().unwrap();
         state.broadcast(
-            &session_id,
+            &spawned.session_id,
             vec![
                 ("type".into(), str_value("event")),
                 ("event".into(), str_value("tab_restarted")),
-                ("session_id".into(), str_value(session_id.clone())),
+                ("session_id".into(), str_value(spawned.session_id.clone())),
                 ("tab_id".into(), str_value(tab_id.clone())),
                 ("title".into(), str_value(source.title.clone())),
-                ("cwd".into(), str_value(source.cwd.clone())),
+                ("cwd".into(), str_value(start_cwd.clone())),
+                ("cwd_fallback".into(), JsonValue::Bool(resolution.fell_back)),
+                ("recorded_cwd".into(), str_value(recorded_cwd.clone())),
             ],
         );
     }
     Ok(vec![
-        ("session_id".into(), str_value(session_id)),
+        ("session_id".into(), str_value(spawned.session_id)),
         ("tab_id".into(), str_value(tab_id)),
+        ("cwd".into(), str_value(start_cwd)),
+        ("cwd_fallback".into(), JsonValue::Bool(resolution.fell_back)),
+        ("recorded_cwd".into(), str_value(recorded_cwd)),
     ])
+}
+
+/// Project root recorded in the Core tab state, or empty
+/// when Core has no definition for the project yet.
+fn project_root_cwd(state: &SharedState, project_id: &str) -> String {
+    let state = state.lock().unwrap();
+    for line in read_tab_state(&state.data_dir).lines() {
+        if let Some(project) = parse_project_state(line) {
+            if project.project_id == project_id {
+                return project.cwd;
+            }
+        }
+    }
+    String::new()
+}
+
+/// Current restore state of one human tab, for the GUI
+/// environment-diff view. Ingests the session inbox first
+/// so the answer includes the shell's latest prompt report.
+/// GUI-only: the method is in neither the Proxy nor the MCP
+/// allowlist, so environment values cannot leave through a
+/// sandbox proxy or a read-only MCP client.
+fn get_tab_env(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, String> {
+    let tab_id = field_str(frame, "tab_id").to_string();
+    let session_id = field_str(frame, "session_id").to_string();
+    if !session_id.is_empty() {
+        ingest_history_inbox(state, &session_id);
+    }
+    let data_dir = state.lock().unwrap().data_dir.clone();
+    let restore = data_dir
+        .as_ref()
+        .and_then(|dir| load_tab_restore(dir, &tab_id));
+    Ok(vec![
+        ("tab_id".into(), str_value(tab_id)),
+        ("found".into(), JsonValue::Bool(restore.is_some())),
+        (
+            "restore_jsonl".into(),
+            str_value(restore.map(|restore| restore.to_text()).unwrap_or_default()),
+        ),
+    ])
+}
+
+struct SpawnedHuman {
+    session_id: String,
 }
 
 /// Spawn a Core-owned human shell session. `tab_id` empty means
 /// a brand-new tab (its id derives from the new session);
-/// a restart passes the existing tab id and title through.
+/// a restart passes the existing tab id and title through,
+/// plus the tab's recorded restore state whose environment
+/// diff is applied over the parent environment. A new tab
+/// passes no restore state, so one tab's diff can never
+/// leak into another tab or project.
+#[allow(clippy::too_many_arguments)]
 fn spawn_human_session(
     state: &SharedState,
     project_id: &str,
     cwd: &str,
+    ledger_cwd: &str,
     size: TerminalSize,
     tab_id: &str,
     title: &str,
     restore_lines: &[String],
-) -> Result<String, String> {
+    restore_state: Option<&TabRestoreState>,
+) -> Result<SpawnedHuman, String> {
     let project_id = project_id.to_string();
     let cwd = cwd.to_string();
+    let ledger_cwd = ledger_cwd.to_string();
     let (session_id, data_dir) = {
         let mut state = state.lock().unwrap();
         state.touch();
@@ -926,8 +1013,23 @@ fn spawn_human_session(
         ("TERMLINK_TAB_ID".to_string(), tab_id.clone()),
         ("TERMLINK_PROJECT_ID".to_string(), project_id.clone()),
     ];
+    // The shell integration reports the environment diff
+    // against its session-start baseline; it needs the
+    // secret-name patterns (single source: termlink-core)
+    // and, on restart, the record file whose diff was just
+    // applied, so it can fold that diff back out of the
+    // baseline. Both variables are TERMLINK_* and therefore
+    // never part of the diff itself.
+    env.push((
+        "TERMLINK_ENV_SECRET_PATTERNS".to_string(),
+        SECRET_ENV_PATTERNS.join(","),
+    ));
     let mut init_script = None;
     if let Some(dir) = &data_dir {
+        env.push((
+            "TERMLINK_RESTORE_STATE".to_string(),
+            tab_restore_path(dir, &tab_id).to_string_lossy().to_string(),
+        ));
         env.push((
             "TERMLINK_HISTORY_INBOX".to_string(),
             history_inbox_path(dir, &session_id)
@@ -945,6 +1047,9 @@ fn spawn_human_session(
         ));
         init_script = write_init_script(dir);
     }
+    let (restore_env, remove_env) = restore_state
+        .map(|restore| restore.restore_lists())
+        .unwrap_or_default();
     let config = SessionConfig {
         cwd: if cwd.is_empty() {
             None
@@ -952,6 +1057,8 @@ fn spawn_human_session(
             Some(PathBuf::from(&cwd))
         },
         env,
+        restore_env,
+        remove_env,
         init_script,
     };
     let session = Session::spawn(size, &config, || {}).map_err(|error| error.to_string())?;
@@ -963,7 +1070,7 @@ fn spawn_human_session(
             kind: SessionKind::Human,
             project_id,
             state: SessionState::Running,
-            cwd,
+            cwd: ledger_cwd,
             command: String::new(),
             rewritten_command: String::new(),
             execution_id: String::new(),
@@ -992,7 +1099,7 @@ fn spawn_human_session(
         );
     }
     spawn_human_pump(Arc::clone(state), session_id.clone());
-    Ok(session_id)
+    Ok(SpawnedHuman { session_id })
 }
 
 /// Ingest new shell-integration records from one session's
@@ -1040,7 +1147,7 @@ fn ingest_history_inbox(state: &SharedState, session_id: &str) {
     };
     live.history_partial = partial;
     drop(live);
-    let Some(store) = history_store(&Some(data_dir)) else {
+    let Some(store) = history_store(&Some(data_dir.clone())) else {
         return;
     };
     let filter = store.load_recording_filter();
@@ -1059,6 +1166,7 @@ fn ingest_history_inbox(state: &SharedState, session_id: &str) {
             .map(|record| (tab_id_for(record), record.project_id.clone()))
     };
     let mut shell_state: Option<bool> = None;
+    let mut restore_state: Option<TabRestoreState> = None;
     for line in lines {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() {
@@ -1067,6 +1175,14 @@ fn ingest_history_inbox(state: &SharedState, session_id: &str) {
         if let Some(awaiting) = shell_state_from_line(line) {
             // Last report in the batch wins.
             shell_state = Some(awaiting);
+            continue;
+        }
+        if let Some(restore) = TabRestoreState::from_inbox_line(line) {
+            // Last prompt report in the batch wins. Parsing
+            // sanitises: secret-looking values are dropped
+            // here even if something other than the shell
+            // integration wrote the line.
+            restore_state = Some(restore);
             continue;
         }
         if let Some(mut record) = HistoryRecord::from_line(line) {
@@ -1097,6 +1213,13 @@ fn ingest_history_inbox(state: &SharedState, session_id: &str) {
             // in-memory value; windows learn via broadcast.
             state.broadcast(session_id, shell_state_event(session_id, awaiting));
         }
+    }
+    if let (Some(restore), Some((tab_id, _))) = (restore_state, attribution) {
+        // Persist per stable tab id so a restart recovers the
+        // working directory and environment diff even across
+        // a Core restart. Attribution is Core's (above), so a
+        // nested shell cannot write another tab's record.
+        let _ = save_tab_restore(&data_dir, &tab_id, &restore);
     }
 }
 
@@ -2081,6 +2204,14 @@ fn close_session(state: &SharedState, frame: &JsonObject) -> Result<EventFrame, 
         .map(tab_id_for);
     match closing_tab {
         Some(tab_id) => {
+            // Closing the tab forgets its restore record too:
+            // the working directory / environment diff belong
+            // to the tab, not to the project. Command history
+            // and the PSReadLine file keep their existing
+            // handling (separate stores, not deleted here).
+            if let Some(dir) = &state.data_dir {
+                delete_tab_restore(dir, &tab_id);
+            }
             let ids: Vec<String> = state
                 .ledger
                 .records

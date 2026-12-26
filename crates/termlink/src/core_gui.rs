@@ -123,6 +123,19 @@ pub enum CoreEvent {
         session_id: String,
         title: String,
         cwd: String,
+        /// The recorded working directory could not be used
+        /// (missing folder or no record) and the tab started
+        /// at the fallback instead; the GUI says so.
+        cwd_fallback: bool,
+        recorded_cwd: String,
+    },
+    /// Answer to a GetTabEnv request: the tab's recorded
+    /// restore state (working directory + environment diff)
+    /// as JSONL, for the environment-diff view.
+    TabEnv {
+        tab_id: String,
+        found: bool,
+        restore_jsonl: String,
     },
 }
 
@@ -214,6 +227,10 @@ pub enum CoreCommand {
         tab_id: String,
         cols: u16,
         rows: u16,
+    },
+    GetTabEnv {
+        tab_id: String,
+        session_id: String,
     },
 }
 
@@ -708,6 +725,27 @@ fn serve(control: &mut CoreClient, command: CoreCommand, send: &dyn Fn(CoreEvent
                 ],
             )
             .is_ok(),
+        CoreCommand::GetTabEnv { tab_id, session_id } => match control.request(
+            "get_tab_env",
+            &[
+                ("tab_id", str_value(tab_id.clone())),
+                ("session_id", str_value(session_id)),
+            ],
+        ) {
+            Ok(response) => send(CoreEvent::TabEnv {
+                tab_id,
+                found: matches!(response.get("found"), Some(JsonValue::Bool(true))),
+                restore_jsonl: field_str(&response, "restore_jsonl").to_string(),
+            }),
+            // An older Core without the method must not tear
+            // down the connection; report "no record".
+            Err(error) if error.kind() == std::io::ErrorKind::Other => send(CoreEvent::TabEnv {
+                tab_id,
+                found: false,
+                restore_jsonl: String::new(),
+            }),
+            Err(_) => false,
+        },
         CoreCommand::RefreshList => match control.request("list_sessions", &[]) {
             Ok(response) => {
                 let (records, tabs) = parse_list(&response);
@@ -793,6 +831,8 @@ fn map_event(frame: &termlink_core::json::JsonObject) -> Option<CoreEvent> {
             session_id: field_str(frame, "session_id").to_string(),
             title: field_str(frame, "title").to_string(),
             cwd: field_str(frame, "cwd").to_string(),
+            cwd_fallback: matches!(frame.get("cwd_fallback"), Some(JsonValue::Bool(true))),
+            recorded_cwd: field_str(frame, "recorded_cwd").to_string(),
         }),
         "session_resize" => Some(CoreEvent::Resized {
             session_id: field_str(frame, "session_id").to_string(),

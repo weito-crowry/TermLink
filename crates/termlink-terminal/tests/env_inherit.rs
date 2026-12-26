@@ -43,7 +43,7 @@ fn spawn_ready(explicit: Vec<(String, String)>) -> Session {
     let config = SessionConfig {
         cwd: None,
         env: explicit,
-        init_script: None,
+        ..Default::default()
     };
     let mut session = Session::spawn(
         TerminalSize {

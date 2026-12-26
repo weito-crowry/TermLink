@@ -189,6 +189,7 @@ mod tests {
             "rename_tab",
             "rename_project",
             "restart_human_tab",
+            "get_tab_env",
             "get_screen",
         ] {
             assert!(!proxy_method_allowed(method), "{method}");
@@ -207,6 +208,7 @@ mod mcp_role_tests {
         for method in [
             "create_human_session",
             "restart_human_tab",
+            "get_tab_env",
             "register_codex_session",
             "append_chunk",
             "finish_session",

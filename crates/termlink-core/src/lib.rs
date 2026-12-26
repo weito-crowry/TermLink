@@ -11,12 +11,19 @@ pub mod chunk_queue;
 pub mod json;
 pub mod settings;
 pub mod store;
+pub mod tab_restore;
 
 pub use chunk_queue::{ChunkQueue, ChunkQueueConfig, ChunkQueueStats};
 pub use settings::{load_settings, save_settings, settings_path, AppSettings};
 pub use store::{
     atomic_write, filter_history_by_tab_ids, search_history, ChunkRecord, DataStore, HistoryRead,
     HistoryRecord, ObservationEvent, RecordingFilter, RetentionReport,
+};
+pub use tab_restore::{
+    apply_env_diff, compute_env_diff, delete_tab_restore, is_diff_excluded_name,
+    is_secret_env_name, load_tab_restore, resolve_restore_cwd, safe_tab_file_stem,
+    save_tab_restore, tab_restore_path, CwdResolution, EnvChangeKind, EnvDiffEntry,
+    ExcludedEnvEntry, TabRestoreState, SECRET_ENV_PATTERNS,
 };
 
 /// How command output bodies are recorded.
